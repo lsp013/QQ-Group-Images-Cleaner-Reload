@@ -11,3 +11,5 @@
 *.gif binary
 *.ico binary
 *.exe binary
+
+*.onnx binary

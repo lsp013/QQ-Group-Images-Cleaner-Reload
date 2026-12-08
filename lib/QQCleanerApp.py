@@ -1,17 +1,29 @@
-﻿import os
+import os
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSettings, Qt, QThreadPool, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QRect,
+    QSettings,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QRubberBand,
     QSplitter,
     QTableWidgetItem,
     QVBoxLayout,
@@ -40,7 +52,6 @@ from qfluentwidgets import (
     ScrollArea,
     SegmentedWidget,
     SimpleCardWidget,
-    SpinBox,
     StrongBodyLabel,
     SubtitleLabel,
     TableWidget,
@@ -58,16 +69,28 @@ from lib.core import (
     TIME_POLICY_EARLIEST,
     TIME_POLICY_MODIFIED,
     FileRecord,
+    MonthGroup,
     aggregate_records,
+    default_scan_folder,
     delete_files,
     discover_qq_accounts,
     format_size,
+    is_image_path,
+    is_path_inside_root,
     records_for_month_keys,
     records_for_range,
     resolve_qq_group_path,
 )
+from lib.FilterView import FilterModeView
 from lib.i18n import I18N_STRINGS
-from lib.workers import DeleteWorker, ScanWorker
+from lib.nsfw import (
+    make_policy as nsfw_default_policy,
+)
+from lib.scan_cache import DEFAULT_SCAN_CACHE_PATH, ScanCache, describe_age
+from lib.thumbs import load_thumbnail
+from lib.whitelist import DEFAULT_WHITELIST_PATH, Whitelist
+from lib.widgets import MonthCombo, YearCombo
+from lib.workers import DeleteWorker, MoveWorker, ScanWorker
 
 
 def resource_path(relative_path: str) -> Path:
@@ -105,6 +128,64 @@ def get_windows_accent_color() -> str:
         return windows_abgr_to_rgb_hex(int(value))
     except Exception:
         return fallback
+
+
+def _qq_image_hint_key(path: str) -> str:
+    """Classify a chosen folder so the UI can remind the user what will be cleaned.
+
+    Returns the i18n key for the reminder that sits under the path bar.  The
+    scan is not restricted by this: the user may point the tool at any folder,
+    they just get told what that folder actually is.
+    """
+
+    if not path:
+        return "folder_hint"
+
+    try:
+        target = Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return "folder_hint"
+
+    parts = [part.lower() for part in target.parts]
+
+    # ``<digits>/Image`` is the shape of every real QQ image folder, including
+    # the Group2 / C2C subfolders underneath it.
+    looks_like_qq = any(
+        parts[index].isdigit() and parts[index + 1] == "image"
+        for index in range(len(parts) - 1)
+    )
+    if looks_like_qq:
+        return "folder_hint"
+
+    noisy_names = {
+        "desktop",
+        "downloads",
+        "download",
+        "documents",
+        "pictures",
+        "music",
+        "videos",
+        "onedrive",
+        "桌面",
+        "下载",
+        "文档",
+        "图片",
+        "音乐",
+        "视频",
+    }
+    looks_noisy = (
+        target.parent == target  # a drive root such as E:\
+        or (parts and parts[-1] in noisy_names)
+        # Tencent Files itself holds every account: far too broad.
+        or "tencent files" in parts
+        or "tencent" in parts[-1:]
+    )
+    if looks_noisy:
+        return "folder_hint_bad"
+
+    # QQ data moved to another drive: ...\QQfiles\<QQ number>\Image is fine,
+    # anything else is merely suspicious.
+    return "folder_hint_outside"
 
 
 def format_month_list(
@@ -273,15 +354,93 @@ class SettingsDialog(MessageBoxBase):
             )
 
 
+class SelectionOverlay(QWidget):
+    """Transparent overlay drawing the selection ring / whitelist ring."""
+
+    ACCENT = QColor(0, 120, 212)
+    WHITELIST = QColor(46, 160, 67)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._selected = False
+        self._whitelisted = False
+
+    def set_selected(self, selected: bool):
+        selected = bool(selected)
+        if self._selected != selected:
+            self._selected = selected
+            self.update()
+
+    def set_whitelisted(self, whitelisted: bool):
+        whitelisted = bool(whitelisted)
+        if self._whitelisted != whitelisted:
+            self._whitelisted = whitelisted
+            self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt naming
+        if not self._selected and not self._whitelisted:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        if self._whitelisted and not self._selected:
+            # Whitelisted only: a full green ring, no fill, no badge.
+            painter.setPen(QPen(self.WHITELIST, 3))
+            painter.setBrush(QColor(0, 0, 0, 0))
+            painter.drawRoundedRect(rect, 8, 8)
+            return
+
+        color = self.WHITELIST if self._whitelisted else self.ACCENT
+        fill = QColor(color)
+        fill.setAlpha(36)
+        painter.setPen(QPen(color, 2))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, 8, 8)
+
+        badge = QRect(rect.right() - 21, rect.top() + 5, 16, 16)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(badge)
+
+        painter.setPen(QPen(QColor(255, 255, 255), 2))
+        painter.drawLine(
+            badge.left() + 4,
+            badge.center().y() + 1,
+            badge.center().x(),
+            badge.bottom() - 4,
+        )
+        painter.drawLine(
+            badge.center().x(),
+            badge.bottom() - 4,
+            badge.right() - 4,
+            badge.top() + 5,
+        )
+
+
 class ThumbnailCard(CardWidget):
     openRequested = Signal(str)
     menuRequested = Signal(str, QPoint)
 
-    def __init__(self, record: FileRecord, pixmap: QPixmap, parent=None):
+    def __init__(
+        self,
+        record: FileRecord,
+        pixmap: QPixmap,
+        parent=None,
+        subtitle: str = "",
+        subtitle_color: QColor | None = None,
+    ):
         super().__init__(parent)
         self.record = record
-        self.setFixedSize(154, 182)
+        self.setFixedSize(154, 202 if subtitle else 182)
         self.setToolTip(record.path)
+
+        # Set by PreviewPanel so the card can route mouse gesture over to it.
+        self.selection_host = None
+        self.selected = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -308,16 +467,74 @@ class ThumbnailCard(CardWidget):
         name_label.setWordWrap(False)
         layout.addWidget(name_label)
 
-    def mouseDoubleClickEvent(self, event):
+        if subtitle:
+            badge = CaptionLabel(subtitle, self)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if subtitle_color is not None:
+                badge.setTextColor(subtitle_color, subtitle_color)
+            layout.addWidget(badge)
+            self.subtitle_label = badge
+        else:
+            self.subtitle_label = None
+
+        self._overlay = SelectionOverlay(self)
+        self._overlay.setGeometry(self.rect())
+        self._overlay.raise_()
+
+    def set_whitelisted(self, whitelisted: bool):
+        """Draw a green ring for images the user put on the whitelist."""
+
+        self._overlay.set_whitelisted(whitelisted)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt naming
+        super().resizeEvent(event)
+        self._overlay.setGeometry(self.rect())
+        self._overlay.raise_()
+
+    def set_selected(self, selected: bool):
+        self.selected = bool(selected)
+        self._overlay.set_selected(self.selected)
+
+    def mousePressEvent(self, event):  # noqa: N802 - Qt naming
+        if event.button() == Qt.MouseButton.LeftButton and self.selection_host is not None:
+            self.selection_host.handle_card_press(self, event)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt naming
+        if (
+            self.selection_host is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            self.selection_host.handle_card_move(event)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802 - Qt naming
+        if event.button() == Qt.MouseButton.LeftButton and self.selection_host is not None:
+            self.selection_host.handle_card_release(self, event)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802 - Qt naming
         if event.button() == Qt.MouseButton.LeftButton:
             self.openRequested.emit(self.record.path)
         super().mouseDoubleClickEvent(event)
 
-    def contextMenuEvent(self, event):
+    def contextMenuEvent(self, event):  # noqa: N802 - Qt naming
         self.menuRequested.emit(self.record.path, event.globalPos())
 
 
 class PreviewPanel(SimpleCardWidget):
+    # Cards are decoded and built in batches of CARD_BATCH once a page holds
+    # more than CARD_SYNC_LIMIT images, so a 100-per-page view no longer blocks
+    # the window for a second while it fills up.
+    CARD_BATCH = 10
+    CARD_SYNC_LIMIT = 24
+
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.app = app
@@ -326,6 +543,20 @@ class PreviewPanel(SimpleCardWidget):
         self.current_month: int | None = None
         self.title_override: str | None = None
         self.current_page = 1
+
+        # --- thumbnail selection state -------------------------------------
+        self.selected_paths: set[str] = set()
+        self.cards: list[ThumbnailCard] = []
+        self._anchor_path: str | None = None
+        self._press_pos: QPoint | None = None
+        self._press_card: ThumbnailCard | None = None
+        self._press_modifiers = Qt.KeyboardModifier.NoModifier
+        self._press_started_selected = False
+        self._additive = False
+        self._dragging = False
+        self._band: QRubberBand | None = None
+        self._band_origin = QPoint()
+        self._base_selection: set[str] = set()
 
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(16, 16, 16, 16)
@@ -339,9 +570,9 @@ class PreviewPanel(SimpleCardWidget):
         control_layout.setVerticalSpacing(8)
         self.per_page_label = CaptionLabel("", self)
         self.items_per_page_combo = ComboBox(self)
-        for value in (12, 20, 40, 80):
+        for value in (20, 40, 60, 80, 100):
             self.items_per_page_combo.addItem(str(value), userData=value)
-        self.items_per_page_combo.setCurrentIndex(1)
+        self.items_per_page_combo.setCurrentIndex(0)
         self.items_per_page_combo.currentIndexChanged.connect(self.refresh)
 
         self.sort_label = CaptionLabel("", self)
@@ -354,6 +585,27 @@ class PreviewPanel(SimpleCardWidget):
         control_layout.addWidget(self.sort_combo, 1, 1)
         self.layout.addLayout(control_layout)
 
+        # "Page 3 / 12" directly under the page-size picker, so the user does
+        # not have to look at the bottom bar to know how much is left.
+        self.pages_hint = CaptionLabel("", self)
+        self.layout.addWidget(self.pages_hint)
+
+        selection_layout = QHBoxLayout()
+        selection_layout.setSpacing(8)
+        self.selection_label = CaptionLabel("", self)
+        self.select_all_button = PushButton("", self)
+        self.clear_selection_button = PushButton("", self)
+        self.delete_selection_button = PushButton("", self)
+        self.select_all_button.clicked.connect(self.select_all_on_page)
+        self.clear_selection_button.clicked.connect(self.clear_selection)
+        self.delete_selection_button.clicked.connect(self.delete_selected)
+        selection_layout.addWidget(self.selection_label)
+        selection_layout.addStretch(1)
+        selection_layout.addWidget(self.select_all_button)
+        selection_layout.addWidget(self.clear_selection_button)
+        selection_layout.addWidget(self.delete_selection_button)
+        self.layout.addLayout(selection_layout)
+
         self.scroll_area = ScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -365,15 +617,33 @@ class PreviewPanel(SimpleCardWidget):
         self.scroll_area.setWidget(self.scroll_widget)
         self.layout.addWidget(self.scroll_area, 1)
 
+        # Rubber band selection starts on the empty area of the flow container.
+        self.scroll_widget.installEventFilter(self)
+
+        self.select_all_shortcut = QShortcut(
+            QKeySequence.StandardKey.SelectAll, self.scroll_area
+        )
+        self.select_all_shortcut.activated.connect(self.select_all_on_page)
+        self.clear_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.scroll_area)
+        self.clear_shortcut.activated.connect(self.clear_selection)
+        self.delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.scroll_area)
+        self.delete_shortcut.activated.connect(self.delete_selected)
+
         page_layout = QHBoxLayout()
+        self.first_button = TransparentToolButton(FIF.UP, self)
         self.prev_button = TransparentToolButton(FIF.LEFT_ARROW, self)
         self.next_button = TransparentToolButton(FIF.RIGHT_ARROW, self)
+        self.last_button = TransparentToolButton(FIF.DOWN, self)
         self.page_label = CaptionLabel("", self)
+        self.first_button.clicked.connect(self.go_first)
         self.prev_button.clicked.connect(lambda: self.change_page(-1))
         self.next_button.clicked.connect(lambda: self.change_page(1))
+        self.last_button.clicked.connect(self.go_last)
+        page_layout.addWidget(self.first_button)
         page_layout.addWidget(self.prev_button)
         page_layout.addWidget(self.page_label, 1, Qt.AlignmentFlag.AlignCenter)
         page_layout.addWidget(self.next_button)
+        page_layout.addWidget(self.last_button)
         self.layout.addLayout(page_layout)
 
         self.update_language()
@@ -391,6 +661,13 @@ class PreviewPanel(SimpleCardWidget):
         self.sort_combo.addItem(self.app.i18n("sort_size_asc"), userData="size_asc")
         self.app.set_combo_by_data(self.sort_combo, current_sort)
         self.sort_combo.blockSignals(False)
+        self.select_all_button.setText(self.app.i18n("selection_all"))
+        self.clear_selection_button.setText(self.app.i18n("selection_clear"))
+        self.delete_selection_button.setText(self.app.i18n("selection_delete"))
+        self.first_button.setToolTip(self.app.i18n("first_page"))
+        self.last_button.setToolTip(self.app.i18n("last_page"))
+        self.scroll_area.setToolTip(self.app.i18n("selection_hint"))
+        self.update_selection_ui()
         self.refresh()
 
     def set_records(
@@ -400,15 +677,26 @@ class PreviewPanel(SimpleCardWidget):
         month: int | None,
         title_override: str | None = None,
     ):
-        self.records = [record for record in records if record.is_image]
+        self.all_records = [record for record in records if record.is_image]
+        self.records = list(self.all_records)
         self.current_year = year
         self.current_month = month
         self.title_override = title_override
         self.current_page = 1
         self.refresh()
 
+    def current_key(self) -> tuple[int, int] | None:
+        if self.current_year is None or self.current_month is None:
+            return None
+        return (self.current_year, self.current_month)
+
     def refresh(self):
         self.clear_thumbnails()
+        self.cards = []
+        # Drop selection entries whose files are gone.
+        self.selected_paths &= {record.path for record in self.records}
+        if self._anchor_path not in self.selected_paths:
+            self._anchor_path = None
 
         if self.title_override:
             self.title_label.setText(
@@ -418,6 +706,7 @@ class PreviewPanel(SimpleCardWidget):
             self.title_label.setText(self.app.i18n("preview_title"))
             self.add_empty_text(self.app.i18n("preview_select_month"))
             self.update_page_controls(1)
+            self.update_selection_ui()
             return
         else:
             self.title_label.setText(
@@ -427,39 +716,292 @@ class PreviewPanel(SimpleCardWidget):
         if not self.records:
             self.add_empty_text(self.app.i18n("preview_empty"))
             self.update_page_controls(1)
+            self.update_selection_ui()
             return
 
-        records = self.sorted_records()
+        visible = self.records
+        if not visible:
+            self.add_empty_text(self.app.i18n("preview_empty"))
+            self.update_page_controls(1)
+            self.update_selection_ui()
+            return
+
+        records = self.sorted_records(visible)
         per_page = self.items_per_page_combo.currentData() or 20
         total_pages = max((len(records) + per_page - 1) // per_page, 1)
         self.current_page = max(1, min(self.current_page, total_pages))
 
         start = (self.current_page - 1) * per_page
         end = start + per_page
-        for record in records[start:end]:
-            pixmap = QPixmap(record.path)
+        # Building a full page of cards in one go means one hundred decodes in
+        # a single event-loop turn, which reads as a freeze.  Small pages stay
+        # synchronous; big pages are filled a batch at a time so the window
+        # keeps painting.
+        self._render_token = getattr(self, "_render_token", 0) + 1
+        token = self._render_token
+        pending = list(records[start:end])
+        if len(pending) <= self.CARD_SYNC_LIMIT:
+            self._add_cards(pending)
+            self._finish_refresh(total_pages)
+        else:
+            self.update_page_controls(total_pages)
+            self._fill_cards(pending, token, total_pages)
+
+    def _add_cards(self, records):
+        for record in records:
+            pixmap = load_thumbnail(record.path)
             if pixmap.isNull():
                 continue
 
-            card = ThumbnailCard(record, pixmap, self.scroll_widget)
+            subtitle = ""
+            subtitle_color = None
+            card = ThumbnailCard(
+                record,
+                pixmap,
+                self.scroll_widget,
+                subtitle=subtitle,
+                subtitle_color=subtitle_color,
+            )
+            card.selection_host = self
             card.openRequested.connect(self.app.open_path)
             card.menuRequested.connect(self.show_context_menu)
+            if record.path in self.app.whitelist:
+                card.set_whitelisted(True)
             self.flow_layout.addWidget(card)
+            card.show()
+            self.cards.append(card)
 
+    def _fill_cards(self, pending, token, total_pages):
+        if token != getattr(self, "_render_token", 0):
+            return
+        batch, rest = pending[: self.CARD_BATCH], pending[self.CARD_BATCH :]
+        self._add_cards(batch)
+        if rest:
+            # Lay out what exists so far, otherwise the first batch sits at
+            # (0, 0) and paints on top of itself while the rest arrives.
+            self.layout_thumbnails()
+            QTimer.singleShot(0, lambda: self._fill_cards(rest, token, total_pages))
+            return
+        self._finish_refresh(total_pages)
+
+    def _finish_refresh(self, total_pages):
         if self.flow_layout.count() == 0:
             self.add_empty_text(self.app.i18n("preview_empty"))
 
-        self.update_page_controls(total_pages)
+        # Force the flow layout to run now.  Without this every freshly built
+        # card stays parked at (0, 0) until something resizes the scroll area,
+        # so the whole page paints stacked in the first cell -- that is the
+        # "first thumbnail is two pictures on top of each other" report, and
+        # it is also why nudging the window width appeared to cure it.
+        self.layout_thumbnails()
 
-    def sorted_records(self) -> list[FileRecord]:
+        self.update_page_controls(total_pages)
+        self._apply_selection_to_cards()
+        self.update_selection_ui()
+
+    # ------------------------------------------------------------------
+    # Selection (click / ctrl / shift / rubber band)
+    # ------------------------------------------------------------------
+    def _apply_selection_to_cards(self):
+        for card in self.cards:
+            card.set_selected(card.record.path in self.selected_paths)
+
+    def update_selection_ui(self):
+        count = len(self.selected_paths)
+        self.selection_label.setText(self.app.i18n("selection_count", count=count))
+        has_selection = count > 0
+        self.delete_selection_button.setEnabled(has_selection)
+        self.clear_selection_button.setEnabled(has_selection)
+        self.select_all_button.setEnabled(bool(self.cards))
+
+    def _card_index(self, card: ThumbnailCard) -> int:
+        try:
+            return self.cards.index(card)
+        except ValueError:
+            return -1
+
+    def handle_card_press(self, card: ThumbnailCard, event):
+        modifiers = event.modifiers()
+        ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        index = self._card_index(card)
+
+        self._press_card = card
+        self._press_pos = event.globalPosition().toPoint()
+        self._press_modifiers = modifiers
+        self._press_started_selected = card.selected
+        self._additive = ctrl
+        self._dragging = False
+
+        if shift and self._anchor_path:
+            anchor_index = next(
+                (
+                    i
+                    for i, candidate in enumerate(self.cards)
+                    if candidate.record.path == self._anchor_path
+                ),
+                index,
+            )
+            low, high = sorted((anchor_index, index))
+            if not ctrl:
+                self.selected_paths.clear()
+            for candidate in self.cards[low : high + 1]:
+                self.selected_paths.add(candidate.record.path)
+            self._apply_selection_to_cards()
+            self.update_selection_ui()
+            return
+
+        if ctrl:
+            if card.record.path in self.selected_paths:
+                self.selected_paths.discard(card.record.path)
+            else:
+                self.selected_paths.add(card.record.path)
+            self._anchor_path = card.record.path
+            self._apply_selection_to_cards()
+            self.update_selection_ui()
+            return
+
+        if card.record.path not in self.selected_paths:
+            self.selected_paths = {card.record.path}
+            self._anchor_path = card.record.path
+            self._apply_selection_to_cards()
+            self.update_selection_ui()
+
+    def handle_card_move(self, event):
+        if self._press_pos is None:
+            return
+
+        position = event.globalPosition().toPoint()
+        if not self._dragging:
+            if (position - self._press_pos).manhattanLength() < 6:
+                return
+            self._dragging = True
+            if self._press_started_selected and not self._additive:
+                # Dragging out of an existing multi-selection extends it.
+                self._begin_band(self._press_pos, set(self.selected_paths))
+            else:
+                if not self._additive:
+                    self.selected_paths.clear()
+                self._begin_band(self._press_pos, set(self.selected_paths))
+        self._update_band(position)
+
+    def handle_card_release(self, card: ThumbnailCard, event):
+        if self._dragging:
+            self._end_band()
+        elif not (
+            self._press_modifiers
+            & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        ):
+            # Plain click on an already selected card collapses the selection.
+            self.selected_paths = {card.record.path}
+            self._anchor_path = card.record.path
+            self._apply_selection_to_cards()
+            self.update_selection_ui()
+
+        self._press_card = None
+        self._press_pos = None
+        self._dragging = False
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt naming
+        if obj is getattr(self, "scroll_widget", None) and hasattr(self, "cards"):
+            event_type = event.type()
+            if (
+                event_type == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                self._additive = bool(
+                    event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                )
+                self._press_pos = event.globalPosition().toPoint()
+                if not self._additive:
+                    self.selected_paths.clear()
+                    self._apply_selection_to_cards()
+                self._anchor_path = None
+                self._dragging = True
+                self._begin_band(self._press_pos, set(self.selected_paths))
+                self.update_selection_ui()
+                return True
+            if event_type == QEvent.Type.MouseMove and self._dragging:
+                self._update_band(event.globalPosition().toPoint())
+                return True
+            if (
+                event_type == QEvent.Type.MouseButtonRelease
+                and self._dragging
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                self._end_band()
+                self._dragging = False
+                self._press_pos = None
+                return True
+
+        return super().eventFilter(obj, event)
+
+    def _begin_band(self, global_pos: QPoint, base_selection: set[str]):
+        if self._band is None:
+            self._band = QRubberBand(QRubberBand.Shape.Rectangle, self.scroll_widget)
+        self._base_selection = set(base_selection)
+        self._band_origin = self.scroll_widget.mapFromGlobal(global_pos)
+        self._band.setGeometry(QRect(self._band_origin, QSize(0, 0)))
+        self._band.show()
+
+    def _update_band(self, global_pos: QPoint):
+        if self._band is None:
+            return
+
+        current = self.scroll_widget.mapFromGlobal(global_pos)
+        rect = QRect(self._band_origin, current).normalized()
+        self._band.setGeometry(rect)
+
+        hit = {
+            card.record.path
+            for card in self.cards
+            if rect.intersects(card.geometry())
+        }
+        self.selected_paths = (self._base_selection | hit) if self._additive else hit
+        self._apply_selection_to_cards()
+        self.update_selection_ui()
+
+    def _end_band(self):
+        if self._band is not None:
+            self._band.hide()
+        self._apply_selection_to_cards()
+        self.update_selection_ui()
+
+    def select_all_on_page(self):
+        self.selected_paths = {card.record.path for card in self.cards}
+        if self.cards:
+            self._anchor_path = self.cards[0].record.path
+        self._apply_selection_to_cards()
+        self.update_selection_ui()
+
+    def clear_selection(self):
+        self.selected_paths.clear()
+        self._anchor_path = None
+        self._apply_selection_to_cards()
+        self.update_selection_ui()
+
+    def delete_selected(self):
+        paths = [card.record.path for card in self.cards if card.record.path in self.selected_paths]
+        if not paths:
+            return
+        self.app.delete_image_paths(paths)
+
+    def sorted_records(self, records: list[FileRecord] | None = None) -> list[FileRecord]:
+        source = self.records if records is None else records
         sort_key = self.sort_combo.currentData() or "time_desc"
         reverse = sort_key.endswith("desc")
 
         if sort_key.startswith("size"):
-            return sorted(self.records, key=lambda record: record.size, reverse=reverse)
+            return sorted(source, key=lambda record: record.size, reverse=reverse)
+        if sort_key.startswith("name"):
+            return sorted(
+                source,
+                key=lambda record: os.path.basename(record.path).lower(),
+                reverse=reverse,
+            )
 
         return sorted(
-            self.records,
+            source,
             key=lambda record: record.timestamp(self.app.time_policy),
             reverse=reverse,
         )
@@ -469,7 +1011,31 @@ class PreviewPanel(SimpleCardWidget):
             item = self.flow_layout.takeAt(0)
             widget = item.widget() if hasattr(item, "widget") else item
             if widget:
+                # Detach NOW, not on the next event loop pass: deleteLater()
+                # alone leaves the old card parked at (0, 0) still visible,
+                # so it paints on top of the first new thumbnail until the
+                # loop happens to run (which is why nudging the window width
+                # appeared to fix it).
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
+
+    def layout_thumbnails(self):
+        """Lay out the cards immediately instead of waiting for a resize.
+
+        ``FlowLayout`` only positions children inside ``setGeometry``, which
+        normally runs on the next layout activation.  Cards created in
+        ``refresh()`` therefore keep their default (0, 0) geometry -- and the
+        zero size -- until something else triggers a relayout, so the first
+        visible cell shows several thumbnails blended together.
+        """
+
+        metrics = self.scroll_area.viewport()
+        width = max(metrics.width() - 8, 64)
+        height = self.flow_layout.heightForWidth(width)
+        target = max(height, metrics.height())
+        self.scroll_widget.resize(width, target)
+        self.flow_layout.setGeometry(QRect(0, 0, width, target))
 
     def add_empty_text(self, text: str):
         label = CaptionLabel(text, self.scroll_widget)
@@ -480,27 +1046,85 @@ class PreviewPanel(SimpleCardWidget):
         self.page_label.setText(
             self.app.i18n("page_label", current=self.current_page, total=total_pages)
         )
+        self.pages_hint.setText(
+            self.app.i18n(
+                "pages_hint", pages=total_pages, count=len(self.records)
+            )
+        )
+        self.first_button.setEnabled(self.current_page > 1)
         self.prev_button.setEnabled(self.current_page > 1)
         self.next_button.setEnabled(self.current_page < total_pages)
+        self.last_button.setEnabled(self.current_page < total_pages)
+
+    def go_first(self):
+        if self.current_page != 1:
+            self.current_page = 1
+            self.refresh()
+
+    def go_last(self):
+        per_page = self.items_per_page_combo.currentData() or 20
+        last = max((len(self.sorted_records()) + per_page - 1) // per_page, 1)
+        if self.current_page != last:
+            self.current_page = last
+            self.refresh()
 
     def change_page(self, delta: int):
         self.current_page += delta
         self.refresh()
 
     def show_context_menu(self, path: str, pos: QPoint):
+        if path not in self.selected_paths:
+            self.selected_paths = {path}
+            self._anchor_path = path
+            self._apply_selection_to_cards()
+            self.update_selection_ui()
+
+        selected_count = len(self.selected_paths)
         menu = RoundMenu(parent=self)
 
         open_action = Action(FIF.PHOTO, self.app.i18n("context_open"))
         open_action.triggered.connect(lambda: self.app.open_path(path))
         folder_action = Action(FIF.FOLDER, self.app.i18n("context_open_dir"))
         folder_action.triggered.connect(lambda: self.app.open_folder(path))
-        delete_action = Action(FIF.DELETE, self.app.i18n("context_delete"))
-        delete_action.triggered.connect(lambda: self.app.delete_single_image(path))
 
         menu.addAction(open_action)
         menu.addAction(folder_action)
         menu.addSeparator()
-        menu.addAction(delete_action)
+
+        whitelist_targets = sorted(self.selected_paths) if selected_count > 1 else [path]
+        all_listed = all(p in self.app.whitelist for p in whitelist_targets)
+        if all_listed:
+            whitelist_action = Action(
+                FIF.REMOVE_FROM, self.app.i18n("whitelist_context_remove")
+            )
+            whitelist_action.triggered.connect(
+                lambda: self.app.unwhitelist_paths(whitelist_targets)
+            )
+        else:
+            whitelist_action = Action(
+                FIF.ACCEPT, self.app.i18n("whitelist_context_add")
+            )
+            whitelist_action.triggered.connect(
+                lambda: self.app.whitelist_paths(whitelist_targets)
+            )
+        menu.addAction(whitelist_action)
+        menu.addSeparator()
+
+        if selected_count > 1:
+            delete_selected_action = Action(
+                FIF.DELETE,
+                self.app.i18n("context_delete_selected", count=selected_count),
+            )
+            delete_selected_action.triggered.connect(self.delete_selected)
+            clear_action = Action(FIF.CANCEL, self.app.i18n("selection_clear"))
+            clear_action.triggered.connect(self.clear_selection)
+            menu.addAction(delete_selected_action)
+            menu.addAction(clear_action)
+        else:
+            delete_action = Action(FIF.DELETE, self.app.i18n("context_delete"))
+            delete_action.triggered.connect(lambda: self.app.delete_single_image(path))
+            menu.addAction(delete_action)
+
         menu.exec(pos)
 
 
@@ -533,6 +1157,8 @@ class QQCleanerApp(FluentWidget):
         self.current_worker = None
         self.is_scanning = False
         self.thread_pool = QThreadPool.globalInstance()
+        self.scan_cache = ScanCache(DEFAULT_SCAN_CACHE_PATH)
+        self.whitelist = Whitelist(DEFAULT_WHITELIST_PATH)
 
         self.time_policy = self.settings.value("time_policy", TIME_POLICY_EARLIEST)
         if self.time_policy not in (TIME_POLICY_EARLIEST, TIME_POLICY_MODIFIED):
@@ -544,9 +1170,18 @@ class QQCleanerApp(FluentWidget):
 
         self.setup_ui()
         self.update_ui_language()
+        self.restore_folder_path()
 
     def i18n(self, key: str, *args, **kwargs) -> str:
-        return I18N_STRINGS[self.lang].get(key, key).format(*args, **kwargs)
+        text = I18N_STRINGS[self.lang].get(key, key)
+        if not args and not kwargs:
+            # Callers may want the raw template (e.g. format_month_list fills
+            # "{count}" itself), so never crash on an unformatted placeholder.
+            return text
+        try:
+            return text.format(*args, **kwargs)
+        except (KeyError, IndexError, ValueError):
+            return text
 
     def setup_ui(self):
         self.resize(1180, 760)
@@ -592,6 +1227,11 @@ class QQCleanerApp(FluentWidget):
         path_layout.addWidget(self.scan_button)
         self.main_layout.addLayout(path_layout)
 
+        # What a scan will touch, spelled out before anything is deleted.
+        self.folder_hint = CaptionLabel("", self)
+        self.folder_hint.setWordWrap(True)
+        self.main_layout.addWidget(self.folder_hint)
+
         control_layout = QHBoxLayout()
         self.time_policy_label = CaptionLabel("", self)
         self.time_policy_combo = ComboBox(self)
@@ -613,40 +1253,48 @@ class QQCleanerApp(FluentWidget):
         )
         self.delete_mode_segment.setCurrentItem(self.delete_mode)
 
+        control_layout.addWidget(self.time_policy_label)
+        control_layout.addWidget(self.time_policy_combo)
+        control_layout.addSpacing(12)
+        control_layout.addWidget(self.delete_mode_label)
+        control_layout.addWidget(self.delete_mode_segment)
+        control_layout.addStretch(1)
+        self.main_layout.addLayout(control_layout)
+
+        # The date range gets its own row: squeezing it into the row above made
+        # the labels overlap as soon as the window was narrower than ~1180 px.
+        date_layout = QHBoxLayout()
         self.delete_label = CaptionLabel("", self)
         self.start_date_label = CaptionLabel("", self)
-        self.start_year_spinbox = SpinBox(self)
+        self.start_year_spinbox = YearCombo(self)
         self.start_year_spinbox.setRange(2000, datetime.now().year)
         self.start_year_spinbox.setValue(2000)
-        self.start_month_spinbox = SpinBox(self)
+        self.start_month_spinbox = MonthCombo(self)
         self.start_month_spinbox.setRange(1, 12)
         self.start_month_spinbox.setValue(1)
         self.end_date_label = CaptionLabel("", self)
-        self.end_year_spinbox = SpinBox(self)
+        self.end_year_spinbox = YearCombo(self)
         self.end_year_spinbox.setRange(2000, datetime.now().year)
         self.end_year_spinbox.setValue(datetime.now().year)
-        self.end_month_spinbox = SpinBox(self)
+        self.end_month_spinbox = MonthCombo(self)
         self.end_month_spinbox.setRange(1, 12)
         self.end_month_spinbox.setValue(datetime.now().month)
         self.delete_button = PrimaryPushButton(FIF.DELETE, "", self)
         self.delete_button.setEnabled(False)
         self.delete_button.clicked.connect(self.start_delete)
 
-        control_layout.addWidget(self.time_policy_label)
-        control_layout.addWidget(self.time_policy_combo)
-        control_layout.addSpacing(10)
-        control_layout.addWidget(self.delete_mode_label)
-        control_layout.addWidget(self.delete_mode_segment)
-        control_layout.addStretch(1)
-        control_layout.addWidget(self.delete_label)
-        control_layout.addWidget(self.start_date_label)
-        control_layout.addWidget(self.start_year_spinbox)
-        control_layout.addWidget(self.start_month_spinbox)
-        control_layout.addWidget(self.end_date_label)
-        control_layout.addWidget(self.end_year_spinbox)
-        control_layout.addWidget(self.end_month_spinbox)
-        control_layout.addWidget(self.delete_button)
-        self.main_layout.addLayout(control_layout)
+        date_layout.addWidget(self.delete_label)
+        date_layout.addSpacing(6)
+        date_layout.addWidget(self.start_date_label)
+        date_layout.addWidget(self.start_year_spinbox)
+        date_layout.addWidget(self.start_month_spinbox)
+        date_layout.addSpacing(10)
+        date_layout.addWidget(self.end_date_label)
+        date_layout.addWidget(self.end_year_spinbox)
+        date_layout.addWidget(self.end_month_spinbox)
+        date_layout.addStretch(1)
+        date_layout.addWidget(self.delete_button)
+        self.main_layout.addLayout(date_layout)
 
         summary_layout = QHBoxLayout()
         self.months_summary = BodyLabel("", self)
@@ -660,21 +1308,30 @@ class QQCleanerApp(FluentWidget):
 
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         splitter.setChildrenCollapsible(False)
+        self.splitter = splitter
 
         left_panel = SimpleCardWidget(self)
+        self.left_panel = left_panel
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(12, 12, 12, 12)
         selection_layout = QHBoxLayout()
         self.select_all_months_button = PushButton(FIF.ACCEPT, "", left_panel)
         self.invert_months_button = PushButton(FIF.SYNC, "", left_panel)
         self.clear_months_button = PushButton(FIF.CLEAR_SELECTION, "", left_panel)
+        # Content filter sits next to the month selection buttons: it works on
+        # the ticked months and its result is shown in the preview on the right.
+        self.nsfw_button = PrimaryPushButton(FIF.FILTER, "", left_panel)
+        self.nsfw_button.setEnabled(False)
         self.select_all_months_button.clicked.connect(self.select_all_months)
         self.invert_months_button.clicked.connect(self.invert_month_selection)
         self.clear_months_button.clicked.connect(self.clear_month_selection)
+        self.nsfw_button.clicked.connect(self.show_nsfw_dialog)
         selection_layout.addStretch(1)
         selection_layout.addWidget(self.select_all_months_button)
         selection_layout.addWidget(self.invert_months_button)
         selection_layout.addWidget(self.clear_months_button)
+        selection_layout.addSpacing(8)
+        selection_layout.addWidget(self.nsfw_button)
         left_layout.addLayout(selection_layout)
 
         self.table = TableWidget(left_panel)
@@ -698,6 +1355,13 @@ class QQCleanerApp(FluentWidget):
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 3)
         splitter.setSizes([720, 360])
+
+        # Filter mode replaces the splitter with a full-width result view.
+        self.filter_view = FilterModeView(self, self)
+        self.filter_view.setVisible(False)
+        self.filter_view.exitRequested.connect(self.exit_filter_mode)
+        self.is_filter_mode = False
+        self.main_layout.addWidget(self.filter_view, 1)
         self.main_layout.addWidget(splitter, 1)
 
         status_layout = QHBoxLayout()
@@ -734,6 +1398,8 @@ class QQCleanerApp(FluentWidget):
         self.scan_button.setText(
             self.i18n("cancel_scan_btn") if self.is_scanning else self.i18n("scan_files_btn")
         )
+        self.nsfw_button.setText(self.i18n("nsfw_button"))
+        self.nsfw_button.setToolTip(self.i18n("nsfw_button_tip"))
         self.time_policy_label.setText(self.i18n("time_policy_label"))
         self.delete_mode_label.setText(self.i18n("delete_mode_label"))
         self.delete_label.setText(self.i18n("delete_prompt"))
@@ -749,8 +1415,15 @@ class QQCleanerApp(FluentWidget):
         )
         self.delete_mode_segment.setItemText(DELETE_MODE_TRASH, self.i18n("delete_mode_trash"))
 
+        if hasattr(self, "folder_hint"):
+            self.update_folder_hint()
+
         self.rebuild_time_policy_combo()
         self.preview_panel.update_language()
+        if hasattr(self, "filter_view"):
+            # The filter view lives in the same window, so a language switch has
+            # to reach its toolbar and both result columns too.
+            self.filter_view.update_language()
         self.update_table_headers()
         self.update_summaries()
         self.update_month_selection_buttons()
@@ -842,12 +1515,143 @@ class QQCleanerApp(FluentWidget):
                 parent=self,
             )
 
+    def update_folder_hint(self, path: str | None = None) -> None:
+        """Put the reminder under the path bar, styled by how risky the folder is.
+
+        The folder is never rejected -- the tool scans whatever the user points
+        it at -- but a drive root or the desktop gets a visible warning.
+        """
+
+        target = self.root_path if path is None else path
+        key = _qq_image_hint_key(target or "")
+        label = getattr(self, "folder_hint", None)
+        if label is None:
+            return
+
+        label.setText(self.i18n(key))
+        palette = {
+            "folder_hint": "#107C10",          # looks right
+            "folder_hint_outside": "#9D5D00",  # plausible but not the usual place
+            "folder_hint_bad": "#C42B1C",      # desktop / drive root
+        }
+        colour = palette.get(key, "#616161")
+        label.setTextColor(QColor(colour))
+        # qfluentwidgets offers no getter for the text colour; keep it so tests
+        # and future code can reason about the severity without a screenshot.
+        self._hint_colour = colour
+
+    def hint_colour(self) -> str:
+        """Colour of the reminder currently shown under the path bar."""
+
+        return getattr(self, "_hint_colour", "")
+
     def set_folder_path(self, path: str):
         self.root_path = path
         self.path_edit.setText(path)
+        self.settings.setValue("folder_path", path)
+        self.update_folder_hint(path)
         self.clear_results()
         self.scan_button.setEnabled(True)
         self.status_label.setText(self.i18n("status_folder_selected", path=path))
+        self.offer_cached_scan()
+
+    def cached_record_count(self) -> int:
+        """Number of records the scan cache holds for the current folder."""
+
+        if not self.root_path:
+            return 0
+        try:
+            return len(self.scan_cache.load(self.root_path))
+        except Exception:
+            return 0
+
+    def offer_cached_scan(self) -> bool:
+        """Load the previous scan instead of walking the folder again.
+
+        The walk takes minutes on a real QQ folder, so after a folder is chosen
+        the cached result is applied straight away; the user can still press
+        "閲嶆柊鎵弿" to force a fresh walk.
+        """
+
+        if not self.root_path:
+            return False
+        try:
+            age = self.scan_cache.age_seconds(self.root_path)
+            records = self.scan_cache.load(self.root_path)
+        except Exception:
+            return False
+        if not records:
+            return False
+
+        self.records = records
+        self.refresh_groups()
+        self.delete_button.setEnabled(bool(self.records))
+        self.nsfw_button.setEnabled(bool(self.records))
+        total_size = sum(record.size for record in self.records)
+        self.status_label.setText(
+            self.i18n(
+                "status_cache_loaded",
+                age=describe_age(age, self.lang),
+                months=len(self.groups),
+                files=len(self.records),
+                size=format_size(total_size),
+            )
+        )
+        InfoBar.success(
+            self.i18n("cache_loaded_title"),
+            self.i18n(
+                "cache_loaded_msg",
+                age=describe_age(age, self.lang),
+                files=len(self.records),
+            ),
+            duration=4000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
+        return True
+
+    def reload_cached_scan(self):
+        """Force re-reading the cache for the current folder."""
+
+        if not self.root_path:
+            return
+        if not self.offer_cached_scan():
+            InfoBar.warning(
+                self.i18n("cache_missing_title"),
+                self.i18n("cache_missing_msg"),
+                duration=3000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self,
+            )
+
+    def restore_folder_path(self):
+        """Pre-fill the last used folder, falling back to the local default.
+
+        When a previous scan of that folder is cached, its result is loaded
+        immediately instead of leaving an empty table behind.
+        """
+
+        if self.root_path:
+            return
+
+        detected = default_scan_folder()
+        candidates = [
+            str(self.settings.value("folder_path", "") or ""),
+            detected,
+        ]
+        for candidate in candidates:
+            if candidate and os.path.isdir(candidate):
+                # set_folder_path() already loads the cached scan when present.
+                self.set_folder_path(candidate)
+                return
+
+        if detected:
+            # Directory missing (drive not mounted yet): still show it so the
+            # user sees what the tool expects to scan.
+            self.path_edit.setText(detected)
+            self.status_label.setText(
+                self.i18n("status_folder_missing", path=detected)
+            )
 
     def clear_results(self):
         self.records = []
@@ -857,6 +1661,7 @@ class QQCleanerApp(FluentWidget):
         self.table.setRowCount(0)
         self.preview_panel.set_records([], None, None)
         self.delete_button.setEnabled(False)
+        self.nsfw_button.setEnabled(False)
         self.progress_percent_label.setText("")
         self.update_month_selection_buttons()
         self.update_summaries()
@@ -887,7 +1692,7 @@ class QQCleanerApp(FluentWidget):
         self.progress_percent_label.setText("0%")
         self.status_label.setText(self.i18n("status_scanning"))
 
-        worker = ScanWorker(self.root_path)
+        worker = ScanWorker(self.root_path, str(DEFAULT_SCAN_CACHE_PATH))
         worker.signals.progress.connect(self.update_progress)
         worker.signals.finished.connect(self.finish_scan)
         worker.signals.canceled.connect(self.finish_scan_canceled)
@@ -907,6 +1712,7 @@ class QQCleanerApp(FluentWidget):
         self.progress_percent_label.setText(format_progress_percent(current, total))
 
     def finish_scan(self, records: list[FileRecord]):
+        worker = self.current_worker
         self.current_worker = None
         self.is_scanning = False
         self.records = records
@@ -916,16 +1722,25 @@ class QQCleanerApp(FluentWidget):
         self.progress_percent_label.setText("")
         self.set_busy(False)
         self.delete_button.setEnabled(bool(self.records))
+        self.nsfw_button.setEnabled(bool(self.records))
 
         total_size = sum(record.size for record in self.records)
-        self.status_label.setText(
-            self.i18n(
-                "status_scan_complete",
-                months=len(self.groups),
-                files=len(self.records),
-                size=format_size(total_size),
-            )
+        status = self.i18n(
+            "status_scan_complete",
+            months=len(self.groups),
+            files=len(self.records),
+            size=format_size(total_size),
         )
+        if worker is not None and getattr(worker, "incremental_used", False):
+            status = self.i18n(
+                "status_scan_incremental",
+                base=status,
+                dirs=getattr(worker, "reused_dirs", 0),
+            )
+        elapsed = getattr(worker, "elapsed", 0.0) if worker is not None else 0.0
+        if elapsed:
+            status = self.i18n("status_scan_elapsed", base=status, seconds=f"{elapsed:.1f}")
+        self.status_label.setText(status)
 
     def finish_scan_canceled(self):
         self.current_worker = None
@@ -960,6 +1775,10 @@ class QQCleanerApp(FluentWidget):
         self.update_summaries()
 
     def populate_table(self):
+        # Remember which month the user is looking at: deleting files rebuilds
+        # this table and must not jump back to the newest month.
+        keep_key = self.current_table_key()
+
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.groups))
 
@@ -995,10 +1814,36 @@ class QQCleanerApp(FluentWidget):
         self.update_month_selection_buttons()
 
         if self.groups:
-            self.table.selectRow(0)
+            row = self.row_for_key(keep_key) if keep_key is not None else -1
+            self.table.selectRow(row if row >= 0 else 0)
             self.refresh_preview_from_checked_or_selection()
         else:
             self.preview_panel.set_records([], None, None)
+
+    def current_table_key(self) -> tuple[int, int] | None:
+        """Year/month of the row the user is currently browsing."""
+
+        # The preview is the most reliable witness: it remembers the month even
+        # while the table is being rebuilt underneath it.
+        key = self.preview_panel.current_key()
+        if key is not None:
+            return key
+
+        selected = self.table.selectedItems()
+        if selected:
+            item = self.table.item(selected[0].row(), 1)
+            data = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+            if data:
+                return tuple(data)
+        return None
+
+    def row_for_key(self, key: tuple[int, int] | None) -> int:
+        if key is None:
+            return -1
+        for row, group in enumerate(self.groups):
+            if (group.year, group.month) == key:
+                return row
+        return -1
 
     def on_table_selection_changed(self):
         if self.checked_month_keys:
@@ -1045,6 +1890,18 @@ class QQCleanerApp(FluentWidget):
         if group:
             self.preview_panel.set_records(list(group.records), group.year, group.month)
 
+    def restore_preview_scope(self, key: tuple[int, int] | None):
+        """Re-show the month the user was browsing instead of the newest one."""
+
+        row = self.row_for_key(key)
+        if row < 0:
+            return
+        self.table.selectRow(row)
+        if self.checked_month_keys:
+            self.refresh_preview_from_checked_or_selection()
+        else:
+            self.refresh_preview_from_selection()
+
     def update_summaries(self):
         total_size = sum(record.size for record in self.records)
         self.months_summary.setText(self.i18n("summary_months", count=len(self.groups)))
@@ -1055,6 +1912,55 @@ class QQCleanerApp(FluentWidget):
         selected_records, scope_text, month_count, month_keys = self.records_for_delete_request()
         if selected_records is None:
             return
+
+        # The whitelist also shields the date-range delete, which does not go
+        # through delete_image_paths(); non-image / out-of-folder records are
+        # refused for the same reason.
+        kept: list[FileRecord] = []
+        unsafe_count = 0
+        for record in selected_records:
+            if not is_image_path(record.path) or not is_path_inside_root(
+                record.path, self.root_path
+            ):
+                unsafe_count += 1
+                continue
+            kept.append(record)
+        if unsafe_count:
+            InfoBar.warning(
+                self.i18n("invalid_delete_title"),
+                self.i18n("invalid_delete_msg", count=unsafe_count),
+                duration=5000,
+                parent=self,
+            )
+            self.status_label.setText(
+                self.i18n("invalid_delete_msg", count=unsafe_count)
+            )
+            if not kept:
+                return
+        selected_records = kept
+
+        blocked = set(self.protected_paths([record.path for record in selected_records]))
+        if blocked:
+            selected_records = [
+                record for record in selected_records if record.path not in blocked
+            ]
+            if not selected_records:
+                InfoBar.warning(
+                    self.i18n("whitelist_protected_title"),
+                    self.i18n("whitelist_protected_all", count=len(blocked)),
+                    duration=4000,
+                    parent=self,
+                )
+                self.status_label.setText(
+                    self.i18n("whitelist_protected_all", count=len(blocked))
+                )
+                return
+            InfoBar.info(
+                self.i18n("whitelist_protected_title"),
+                self.i18n("whitelist_protected_some", count=len(blocked)),
+                duration=4000,
+                parent=self,
+            )
 
         if not selected_records:
             message = self.i18n("error_no_delete_records")
@@ -1236,6 +2142,15 @@ class QQCleanerApp(FluentWidget):
         )
 
     def delete_single_image(self, path: str):
+        if self.protected_paths([path]):
+            InfoBar.warning(
+                self.i18n("whitelist_protected_title"),
+                self.i18n("whitelist_protected_all", count=1),
+                duration=4000,
+                parent=self,
+            )
+            return
+
         box = MessageBox(
             self.i18n("confirm_delete_title"),
             self.i18n(
@@ -1277,8 +2192,58 @@ class QQCleanerApp(FluentWidget):
 
     def remove_deleted_paths(self, paths):
         deleted = set(paths)
+        if not deleted:
+            return
         self.records = [record for record in self.records if record.path not in deleted]
-        self.refresh_groups()
+        # Keep the scan cache in sync so the next start does not resurrect them.
+        try:
+            self.scan_cache.remove_paths(deleted, self.root_path or None)
+        except Exception:
+            pass
+        if self.is_filter_mode:
+            # The filter view owns the thumbnails; rebuilding the table under it
+            # would only re-select a month the user is not looking at.
+            self.filter_view.drop_paths(deleted)
+            return
+        # Prune the affected months in place instead of re-aggregating every
+        # record: 318k records took ~0.4s plus a full table rebuild, which is
+        # the "window freezes after deleting" report.
+        if self.prune_groups(deleted):
+            self.checked_month_keys = {
+                key for key in self.checked_month_keys if key in self.group_map
+            }
+            self.populate_table()
+            self.update_summaries()
+
+    def prune_groups(self, deleted: set[str]) -> bool:
+        """Drop ``deleted`` paths from the month groups without re-aggregating."""
+
+        if not deleted:
+            return False
+        changed = False
+        kept_groups = []
+        for group in self.groups:
+            kept = [record for record in group.records if record.path not in deleted]
+            if len(kept) == len(group.records):
+                kept_groups.append(group)
+                continue
+            changed = True
+            if not kept:
+                continue
+            kept_groups.append(
+                MonthGroup(
+                    group.year,
+                    group.month,
+                    sum(record.size for record in kept),
+                    tuple(kept),
+                )
+            )
+        if changed:
+            self.groups = kept_groups
+            self.group_map = {
+                (group.year, group.month): group for group in self.groups
+            }
+        return changed
 
     def set_busy(self, is_busy: bool):
         self.scan_button.setText(
@@ -1288,6 +2253,7 @@ class QQCleanerApp(FluentWidget):
             (self.is_scanning and is_busy) or (not is_busy and bool(self.root_path))
         )
         self.delete_button.setEnabled(not is_busy and bool(self.records))
+        self.nsfw_button.setEnabled(not is_busy and bool(self.records))
         self.browse_button.setEnabled(not is_busy)
         self.auto_select_button.setEnabled(not is_busy)
         self.time_policy_combo.setEnabled(not is_busy)
@@ -1301,6 +2267,143 @@ class QQCleanerApp(FluentWidget):
         ):
             widget.setEnabled(not is_busy)
 
+    def records_in_current_scope(self) -> list[FileRecord]:
+        """Records the user is currently working on.
+
+        Checked months win (that is what the content filter is documented to
+        work on). Otherwise the month being browsed in the preview is used, and
+        only then does the date range come into play.
+        """
+
+        if self.checked_month_keys:
+            return records_for_month_keys(self.groups, self.checked_month_keys)
+
+        key = self.current_table_key()
+        if key is not None:
+            group = self.group_map.get(key)
+            if group is not None and group.records:
+                return list(group.records)
+
+        try:
+            start_year = int(self.start_year_spinbox.value())
+            start_month = int(self.start_month_spinbox.value())
+            end_year = int(self.end_year_spinbox.value())
+            end_month = int(self.end_month_spinbox.value())
+        except ValueError:
+            return list(self.records)
+
+        if (start_year, start_month) > (end_year, end_month):
+            return list(self.records)
+
+        selected = records_for_range(
+            self.groups, start_year, start_month, end_year, end_month
+        )
+        return selected or list(self.records)
+
+    def show_nsfw_dialog(self):
+        """Enter filter mode: the month table folds away, results fill the width."""
+
+        records = self.records_in_current_scope()
+        if not records:
+            InfoBar.warning(
+                self.i18n("nsfw_dialog_title"),
+                self.i18n("error_no_delete_records"),
+                duration=3000,
+                parent=self,
+            )
+            return
+
+        # The model files are only needed by the NSFW category, and that check
+        # lives in FilterModeView.start_scan so long/gif/text/capture still work
+        # without any model on disk.
+        hint_key = _qq_image_hint_key(self.root_path)
+        if hint_key == "folder_hint_bad":
+            box = MessageBox(
+                self.i18n("folder_warn_title"),
+                self.i18n(
+                    "folder_warn_msg",
+                    path=self.root_path,
+                    count=f"{len(records):,}",
+                ),
+                self,
+            )
+            box.yesButton.setText(self.i18n("confirm_btn"))
+            box.cancelButton.setText(self.i18n("cancel_btn"))
+            if not box.exec():
+                return
+        self.enter_filter_mode(records)
+
+    def enter_filter_mode(self, records=None):
+        if records is None:
+            records = self.records_in_current_scope()
+        self.filter_scope_key = self.current_table_key()
+        self.is_filter_mode = True
+        self.splitter.setVisible(False)
+        self.filter_view.setVisible(True)
+        self.filter_view.update_language()
+        self.filter_view.prepare(
+            records,
+            self.make_filter_card,
+            per_page=self.preview_panel.items_per_page_combo.currentData() or 20,
+        )
+
+    def exit_filter_mode(self):
+        if not self.is_filter_mode:
+            return
+        self.is_filter_mode = False
+        self.filter_view.setVisible(False)
+        self.splitter.setVisible(True)
+        key = getattr(self, "filter_scope_key", None)
+        if key is not None:
+            self.restore_preview_scope(key)
+        else:
+            self.refresh_preview_from_checked_or_selection()
+
+    def make_filter_card(self, record: FileRecord, parent: QWidget):
+        """Thumbnail for the filter view, badged with its score."""
+
+        pixmap = load_thumbnail(record.path)
+        if pixmap.isNull():
+            return None
+        view = self.filter_view
+        score = view.hits.get(record.path, 0.0)
+        mode = view.mode
+        if mode in (view.MODE_NSFW,):
+            policy = view.policy or nsfw_default_policy()
+            if score >= policy.nsfw_threshold:
+                color = QColor(220, 60, 60)
+            elif score >= policy.review_threshold:
+                color = QColor(214, 145, 20)
+            else:
+                color = QColor(46, 160, 67)
+        else:
+            # Every other category is a single yes/no cut.
+            threshold = view._threshold()
+            color = QColor(220, 60, 60) if score >= threshold else QColor(46, 160, 67)
+        if mode == view.MODE_GIF:
+            badge = ""
+        elif mode == view.MODE_LONG:
+            badge = f"{score:.2f}"
+        else:
+            badge = f"{score:.2f}" if view.hits else ""
+        return ThumbnailCard(
+            record,
+            pixmap,
+            parent,
+            subtitle=badge,
+            subtitle_color=color,
+        )
+
+    def apply_filter_hits(self, records, hits, policy):
+        """Hand a finished scan to the filter view (no re-inference).
+
+        The status line is left to ``FilterModeView`` -- it words it per category
+        ("疑似截图" / "长图" / "疑似不雅"), and writing a fixed "疑似不雅" line
+        here made the capture run show both wordings at once.
+        """
+
+        self.filter_view.set_results(records, hits, policy, self.make_filter_card)
+
     def open_path(self, path: str):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
             InfoBar.error(
@@ -1310,10 +2413,273 @@ class QQCleanerApp(FluentWidget):
                 parent=self,
             )
 
+    def delete_image_paths(self, paths: list[str], on_finished=None, prompt=None):
+        """Delete an explicit list of preview images (multi-selection).
+
+        ``on_finished`` receives the DeleteResult after the worker finishes, so
+        callers (the content filter dialog) can drop only the files that really
+        went away.  ``prompt`` lets a caller swap the confirmation text (the
+        filter columns use it for "delete this whole column").
+        """
+
+        paths = [path for path in dict.fromkeys(paths) if path]
+        if not paths:
+            return
+
+        # Whitelisted images and anything that is not a scanned image file are
+        # protected. Every batch delete entry point ("delete this column",
+        # "delete selected", preview multi-select) funnels through here, so
+        # filtering once covers all of them.
+        paths = self.ensure_removable(paths)
+        if not paths:
+            return
+
+        size_by_path = {record.path: record.size for record in self.records}
+        total_size = sum(size_by_path.get(path, 0) for path in paths)
+
+        if prompt is not None:
+            title, message = prompt
+        else:
+            title = self.i18n("confirm_delete_title")
+            message = self.i18n(
+                "confirm_multi_delete_msg",
+                mode=self.delete_mode_text(self.delete_mode),
+                count=len(paths),
+                size=format_size(total_size),
+            )
+
+        box = MessageBox(title, message, self)
+        box.yesButton.setText(self.i18n("confirm_btn"))
+        box.cancelButton.setText(self.i18n("cancel_btn"))
+        if not box.exec():
+            return
+
+        self.set_busy(True)
+        self.status_label.setText(
+            self.i18n("status_deleting", current=0, total=len(paths))
+        )
+        worker = DeleteWorker(
+            paths,
+            self.delete_mode,
+            root_path=self.root_path,
+            safety_error_message=self.i18n("error_delete_outside_root"),
+        )
+        worker.signals.progress.connect(self.update_delete_progress)
+        worker.signals.finished.connect(self.finish_delete)
+        if on_finished is not None:
+            worker.signals.finished.connect(on_finished)
+        worker.signals.error.connect(self.handle_delete_error)
+        self.current_worker = worker
+        self.thread_pool.start(worker)
+
+    def protected_paths(self, paths):
+        """Return the subset of ``paths`` that the whitelist shields from deletion."""
+
+        book = getattr(self, "whitelist", None)
+        if book is None:
+            return []
+        return [path for path in paths if path in book]
+
+    def unsafe_paths(self, paths):
+        """Return paths that are not deletable images inside the scan folder.
+
+        Two reasons qualify: the file is not a supported image, or it lives
+        outside the folder the user actually scanned.  Both cases mean the
+        request did not come from a thumbnail we showed, so it must be stopped
+        and surfaced instead of deleted quietly.
+        """
+
+        unsafe = []
+        for path in paths:
+            if not is_image_path(path) or not is_path_inside_root(
+                path, self.root_path
+            ):
+                unsafe.append(path)
+        return unsafe
+
+    def ensure_removable(self, paths) -> list[str]:
+        """Drop whitelisted / non-image / out-of-scope paths before a delete.
+
+        Every delete entry point funnels through here so the checks cannot be
+        bypassed by a new button.  Returns the paths that may really be
+        deleted; an empty list means the caller must stop.
+        """
+
+        paths = [path for path in dict.fromkeys(paths) if path]
+        if not paths:
+            return []
+
+        unsafe = self.unsafe_paths(paths)
+        if unsafe:
+            blocked = set(unsafe)
+            paths = [path for path in paths if path not in blocked]
+            InfoBar.warning(
+                self.i18n("invalid_delete_title"),
+                self.i18n("invalid_delete_msg", count=len(unsafe)),
+                duration=5000,
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+            )
+            if not paths:
+                self.status_label.setText(
+                    self.i18n("invalid_delete_msg", count=len(unsafe))
+                )
+                return []
+
+        blocked_paths = self.protected_paths(paths)
+        if blocked_paths:
+            blocked = set(blocked_paths)
+            paths = [path for path in paths if path not in blocked]
+            if not paths:
+                InfoBar.warning(
+                    self.i18n("whitelist_protected_title"),
+                    self.i18n("whitelist_protected_all", count=len(blocked_paths)),
+                    duration=4000,
+                    parent=self,
+                    position=InfoBarPosition.TOP_RIGHT,
+                )
+                return []
+            InfoBar.info(
+                self.i18n("whitelist_protected_title"),
+                self.i18n("whitelist_protected_some", count=len(blocked_paths)),
+                duration=4000,
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+            )
+
+        return paths
+
+    def whitelist_paths(self, paths):
+        """Put images on the whitelist and paint them with a green ring."""
+
+        paths = [path for path in dict.fromkeys(paths) if path]
+        if not paths:
+            return
+        added = self.whitelist.add(paths)
+        self.refresh_whitelist_marks(paths)
+        if self.is_filter_mode:
+            self.filter_view.update_summary()
+        if added:
+            InfoBar.success(
+                self.i18n("whitelist_title"),
+                self.i18n(
+                    "whitelist_added",
+                    count=added,
+                    total=len(self.whitelist),
+                ),
+                duration=4000,
+                parent=self,
+            )
+        else:
+            InfoBar.info(
+                self.i18n("whitelist_title"),
+                self.i18n("whitelist_already", count=len(paths)),
+                duration=3000,
+                parent=self,
+            )
+
+    def unwhitelist_paths(self, paths):
+        """Take images off the whitelist again (right-click menu)."""
+
+        paths = [path for path in dict.fromkeys(paths) if path]
+        if not paths:
+            return
+        removed = self.whitelist.discard(paths)
+        self.refresh_whitelist_marks(paths)
+        if self.is_filter_mode:
+            self.filter_view.update_summary()
+        if removed:
+            InfoBar.success(
+                self.i18n("whitelist_title"),
+                self.i18n("whitelist_removed", count=removed),
+                duration=3000,
+                parent=self,
+            )
+
+    def refresh_whitelist_marks(self, paths):
+        """Re-paint the ring on every card that shows one of ``paths``."""
+
+        wanted = {os.path.normcase(path) for path in paths}
+        for panel in (self.preview_panel, self.filter_view.nsfw_column, self.filter_view.sfw_column):
+            for card in getattr(panel, "cards", []):
+                if os.path.normcase(card.record.path) in wanted:
+                    card.set_whitelisted(card.record.path in self.whitelist)
+
+    def save_images_to_folder(self, paths: list[str], copy: bool = False):
+        """Move or copy an explicit list of images into a folder the user picks."""
+
+        paths = [path for path in dict.fromkeys(paths) if path]
+        if not paths:
+            return
+
+        folder = QFileDialog.getExistingDirectory(
+            self, self.i18n("save_folder_title"), str(Path(paths[0]).parent)
+        )
+        if not folder:
+            return
+
+        action = self.i18n("save_action_copy" if copy else "save_action_move")
+        noun = self.i18n("save_copy" if copy else "save_move")
+        box = MessageBox(
+            self.i18n("save_title"),
+            self.i18n(
+                "save_msg",
+                count=len(paths),
+                action=noun,
+                path=folder,
+            ),
+            self,
+        )
+        box.yesButton.setText(self.i18n("confirm_btn"))
+        box.cancelButton.setText(self.i18n("cancel_btn"))
+        if not box.exec():
+            return
+
+        self.set_busy(True)
+        worker = MoveWorker(
+            paths,
+            folder,
+            root_path=self.root_path,
+            safety_error_message=self.i18n("error_delete_outside_root"),
+            copy=copy,
+        )
+        worker.signals.finished.connect(
+            lambda result: self.finish_save(result, action, folder)
+        )
+        worker.signals.error.connect(self.handle_delete_error)
+        self.current_worker = worker
+        self.thread_pool.start(worker)
+
+    def finish_save(self, result, action: str, folder: str):
+        self.current_worker = None
+        self.set_busy(False)
+        self.progress.setValue(0)
+        if result.moved_count:
+            InfoBar.success(
+                self.i18n("save_title"),
+                self.i18n(
+                    "save_done",
+                    action=action,
+                    count=result.moved_count,
+                    path=folder,
+                ),
+                duration=4000,
+                parent=self,
+            )
+        if result.error_count:
+            InfoBar.error(
+                self.i18n("error_title"),
+                self.i18n("save_error", count=result.error_count),
+                duration=6000,
+                parent=self,
+            )
+
     def open_folder(self, path: str):
         if sys.platform == "win32":
             try:
-                subprocess.Popen(["explorer", "/select,", path])
+                # explorer needs "/select,<path>" as a SINGLE argument; passing
+                # "/select," and the path separately makes it ignore the file.
+                subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
                 return
             except OSError:
                 pass

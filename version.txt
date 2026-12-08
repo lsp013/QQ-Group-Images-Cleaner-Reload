@@ -6,8 +6,8 @@ VSVersionInfo(
   ffi=FixedFileInfo(
     # filevers and prodvers should be always a tuple with four items: (1, 0, 0, 0)
     # Set not needed items to zero 0.
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=(0, 0, 1, 0),
+    prodvers=(0, 0, 1, 0),
     # Contains a bitmask that specifies the valid bits 'flags'r
     mask=0x3f,
     # Contains a bitmask that specifies the Boolean attributes of the file.
@@ -29,15 +29,15 @@ VSVersionInfo(
       [
       StringTable(
         u'000004b0',
-        [StringStruct(u'CompanyName', u'steven-jianhao-li'),
-        StringStruct(u'FileDescription', u'QQ Group Images Cleaner'),
-        StringStruct(u'FileVersion', u'2.0.0'),
-        StringStruct(u'InternalName', u'QQCleaner'),
-        StringStruct(u'LegalCopyright', u'(c) steven-jianhao-li. All rights reserved.'),
+        [StringStruct(u'CompanyName', u'QQ Group Images Cleaner contributors'),
+        StringStruct(u'FileDescription', u'QQ Group Images Cleaner (Reload)'),
+        StringStruct(u'FileVersion', u'0.0.1'),
+        StringStruct(u'InternalName', u'QQGroupImagesCleaner'),
+        StringStruct(u'LegalCopyright', u'(c) 2026 konsheng and contributors. MIT License.'),
         StringStruct(u'OriginalFilename', u'QQ-Group-Images-Cleaner.exe'),
-        StringStruct(u'ProductName', u'QQ Group Images Cleaner'),
-        StringStruct(u'ProductVersion', u'2.0.0')])
-      ]), 
+        StringStruct(u'ProductName', u'QQ Group Images Cleaner (Reload)'),
+        StringStruct(u'ProductVersion', u'0.0.1')])
+      ]),
     VarFileInfo([VarStruct(u'Translation', [0, 1200])])
   ]
 )
