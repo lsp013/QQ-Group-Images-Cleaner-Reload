@@ -21,7 +21,6 @@ DEFAULT = [
     "move_check.py",
     "nsfw_check.py",
     "policy_check.py",
-    "e2e_check.py",
     "screenshot_check.py",
     "category_check.py",
     "scan_cache_check.py",
@@ -35,16 +34,23 @@ DEFAULT = [
     "extras_check.py",
     "column_ink_check.py",
     "whitelist_check.py",
+    "selection_whitelist_check.py",
     "incscan_check.py",
     "hint_check.py",
     "delete_guard_check.py",
     "paging_check.py",
     "sort_check.py",
     "cache_budget_check.py",
+    "scan_worker_timing_check.py",
+    "thumbs_bench_check.py",
+    "preview_batch_check.py",
+    "filter_tasks_check.py",
+    "parallel_walk_check.py",
 ]
 
 # These need the real QQ folder / a real window and fail on a clean machine.
-NEEDS_DATA = ["overlap_check.py", "layout_rows_check.py"]
+# These suites also require the real QQ thumbnails referenced by bench/sample.json.
+NEEDS_DATA = ["overlap_check.py", "layout_rows_check.py", "e2e_check.py"]
 
 names = sys.argv[1:] or DEFAULT
 if "--all" in names:

@@ -19,12 +19,12 @@ import os
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from lib.cache_budget import BUDGET_MB, maintain
 from lib.core import app_data_dir
+from lib.filter_tasks import ordered_filter_map
 
 # numpy + Pillow take about a second to import and are only needed once a scan
 # actually decodes an image, so they are loaded on first use instead of at
@@ -363,14 +363,11 @@ def scan_paths(
     if cancel is not None and cancel.is_set():
         return hits
 
-    with ThreadPoolExecutor(max_workers=threads) as pool:
-        for hit in pool.map(work, paths):
-            hits.append(hit)
-            done += 1
-            if progress is not None:
-                progress(done, total)
-            if cancel is not None and cancel.is_set():
-                break
+    for hit in ordered_filter_map(work, paths, threads=threads, cancel=cancel):
+        hits.append(hit)
+        done += 1
+        if progress is not None:
+            progress(done, total)
 
     if cache is not None:
         cache.commit()

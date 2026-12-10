@@ -19,6 +19,7 @@ class ScanWorkerSignals(QObject):
     finished = Signal(object)
     canceled = Signal()
     error = Signal(str)
+    timing = Signal(object, float)
 
 
 class ScanWorker(QRunnable):
@@ -36,8 +37,11 @@ class ScanWorker(QRunnable):
         self.signals = ScanWorkerSignals()
         # Filled in by run() so the UI can say what the walk actually did.
         self.incremental_used = False
+        self.used_cached_data = False
         self.summary = ""
         self.elapsed = 0.0
+        self.phase_times: dict[str, float] = {}
+        self.cache_write_error = ""
         self.reused_dirs = 0
         self.scanned_dirs = 0
 
@@ -49,8 +53,12 @@ class ScanWorker(QRunnable):
         started = time.perf_counter()
         try:
             records = self._scan()
-            self.elapsed = time.perf_counter() - started
+            self.phase_times["scan_and_load"] = time.perf_counter() - started
+            persist_started = time.perf_counter()
             self._persist(records)
+            self.phase_times["persist"] = time.perf_counter() - persist_started
+            self.elapsed = time.perf_counter() - started
+            self.signals.timing.emit(dict(self.phase_times), self.elapsed)
             self.signals.finished.emit(records)
         except ScanCanceled:
             self.signals.canceled.emit()
@@ -64,19 +72,26 @@ class ScanWorker(QRunnable):
         from lib.incscan import DirSnapshot, IncrementalScan
         from lib.scan_cache import ScanCache
 
+        phase_started = time.perf_counter()
         cache = ScanCache(self.cache_path)
         try:
             cached = cache.load(self.root_path)
         finally:
             cache.close()
+        self.phase_times["file_cache_load"] = time.perf_counter() - phase_started
+
+        phase_started = time.perf_counter()
         snapshot = DirSnapshot(self.cache_path)
         try:
             known = snapshot.load(self.root_path)
         finally:
             snapshot.close()
+        self.phase_times["directory_snapshot_load"] = time.perf_counter() - phase_started
 
         if not cached or not known:
             return self._full_scan()
+
+        phase_started = time.perf_counter()
 
         scanner = IncrementalScan(
             self.root_path,
@@ -86,7 +101,9 @@ class ScanWorker(QRunnable):
             self.cancel_event,
         )
         records = scanner.run()
+        self.phase_times["incremental_walk"] = time.perf_counter() - phase_started
         self.incremental_used = True
+        self.used_cached_data = bool(scanner.reused_files)
         self.reused_dirs = scanner.reused_dirs
         self.scanned_dirs = scanner.scanned_dirs
         self.summary = scanner.summary()
@@ -95,12 +112,14 @@ class ScanWorker(QRunnable):
 
     def _full_scan(self) -> list:
         stats: dict = {}
+        started = time.perf_counter()
         records = scan_files(
             self.root_path,
             self.signals.progress.emit,
             self.cancel_event,
             dir_stats=stats,
         )
+        self.phase_times["full_walk"] = time.perf_counter() - started
         self.dir_stats = stats
         self.summary = f"full scan: {len(stats)} directories"
         return records
@@ -112,12 +131,15 @@ class ScanWorker(QRunnable):
             from lib.incscan import DirSnapshot, collect_dir_stats
             from lib.scan_cache import ScanCache
 
+            phase_started = time.perf_counter()
             cache = ScanCache(self.cache_path)
             try:
                 cache.save(self.root_path, records)
             finally:
                 cache.close()
+            self.phase_times["file_cache_save"] = time.perf_counter() - phase_started
 
+            phase_started = time.perf_counter()
             stats = getattr(self, "dir_stats", None)
             if stats is None:
                 stats = collect_dir_stats(records)
@@ -126,9 +148,10 @@ class ScanWorker(QRunnable):
                 snapshot.save(stats, self.root_path)
             finally:
                 snapshot.close()
-        except Exception:
+            self.phase_times["directory_snapshot_save"] = time.perf_counter() - phase_started
+        except Exception as exc:
             # A broken cache must never lose a successful scan.
-            pass
+            self.cache_write_error = f"{type(exc).__name__}: {exc}"
 
 
 class DeleteWorkerSignals(QObject):

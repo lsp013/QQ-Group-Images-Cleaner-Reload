@@ -131,7 +131,7 @@ def run(app, tmp):
         window.preview_panel.items_per_page_combo.itemData(i)
         for i in range(window.preview_panel.items_per_page_combo.count())
     ]
-    check("per-page options", values == [20, 40, 60, 80, 100], values)
+    check("per-page options", values == [20, 50, 100, 500, 1000], values)
     check("default is 20", window.preview_panel.items_per_page_combo.currentData() == 20)
 
     print("== delete-kind deletes the whole column, not the page ==")

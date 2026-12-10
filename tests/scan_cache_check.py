@@ -54,6 +54,21 @@ check("has_cache true", cache.has_cache(root))
 age = cache.age_seconds(root)
 check("age is small", age is not None and age < 5, repr(age))
 
+# A failed full replacement rolls back, leaving the previous valid cache intact.
+class BrokenRecords:
+    def __iter__(self):
+        yield records[0]
+        raise RuntimeError("injected cache serialization failure")
+
+
+failed_save = False
+try:
+    cache.save(root, BrokenRecords())
+except RuntimeError:
+    failed_save = True
+check("failed save reports the error", failed_save)
+check("failed save preserves previous rows", cache.load(root) == records)
+
 # A second save replaces, never appends.
 cache.save(root, records[:2])
 check("save replaces", len(cache.load(root)) == 2, str(len(cache.load(root))))
@@ -67,6 +82,20 @@ check(
     "remove_paths keeps others",
     all(record.path != records[1].path for record in remaining),
 )
+
+# A cached ancestor can answer a differently-cased child path on Windows,
+# without admitting sibling prefixes such as Group20.
+ancestor = os.path.join(tmpdir, "QQfiles", "100000001", "Image")
+ancestor_cache = ScanCache(db_path)
+ancestor_records = [
+    FileRecord(os.path.join(ancestor, "Group2", "a.jpg"), 11, 1.0, 2.0, 3.0),
+    FileRecord(os.path.join(ancestor, "Group20", "b.jpg"), 22, 4.0, 5.0, 6.0),
+]
+ancestor_cache.save(ancestor, ancestor_records)
+child = os.path.join(ancestor, "group2")
+child_loaded = ancestor_cache.load(child)
+check("ancestor cache filters child and excludes sibling prefix", len(child_loaded) == 1 and os.path.basename(child_loaded[0].path) == "a.jpg", repr(child_loaded))
+ancestor_cache.close()
 
 # A different root is independent.
 other = os.path.join(tmpdir, "somewhere", "else")

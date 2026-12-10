@@ -165,25 +165,22 @@ class DirSnapshot:
                 if found is None:
                     return {}
                 base_key, base_display = found
-                rows = conn.execute(
+                cursor = conn.execute(
                     "SELECT rel, mtime, file_count FROM dirs WHERE root=?",
                     (base_key,),
-                ).fetchall()
+                )
                 base = base_display or base_key
-                pairs = [
-                    (join_root(base, rel), mtime, count)
-                    for rel, mtime, count in rows
-                ]
                 if base_key != normalise(root):
                     wanted = os.path.normpath(str(root))
                     sub_root = relative_to_root(wanted, base)
                     if sub_root is None:
                         return {}
                     prefix = os.path.normcase(sub_root) + os.sep
+                    normalised_sub_root = os.path.normcase(sub_root)
                     re_rooted: dict[str, tuple[float, int]] = {}
-                    for rel, mtime, count in rows:
+                    for rel, mtime, count in cursor:
                         name = os.path.normcase(rel)
-                        if name == os.path.normcase(sub_root):
+                        if name == normalised_sub_root:
                             # The child folder itself is a row of the parent.
                             re_rooted[dir_key(wanted)] = (mtime / 1000.0, count)
                         elif name.startswith(prefix):
@@ -193,6 +190,10 @@ class DirSnapshot:
                                 count,
                             )
                     return re_rooted
+                pairs = [
+                    (join_root(base, rel), mtime, count)
+                    for rel, mtime, count in cursor
+                ]
         return {
             dir_key(directory): (mtime / 1000.0, count)
             for directory, mtime, count in pairs
@@ -203,26 +204,38 @@ class DirSnapshot:
 
         key = normalise(root) if root else ""
         display = os.path.normpath(str(root)) if root else ""
-        rows = []
-        for directory, (mtime, count) in stats.items():
-            rel = relative_to_root(directory, display) if display else None
-            rows.append(
-                (
+
+        def iter_rows():
+            for directory, (mtime, count) in stats.items():
+                rel = relative_to_root(directory, display) if display else None
+                yield (
                     key,
                     rel if rel is not None else directory,
                     int(round(mtime * 1000)),
                     count,
                 )
-            )
+
         with self._lock:
             conn = self._connection()
-            conn.execute("DELETE FROM dirs WHERE root=?", (key,))
-            conn.executemany(
-                "INSERT OR REPLACE INTO dirs (root, rel, mtime, file_count)"
-                " VALUES (?,?,?,?)",
-                rows,
-            )
-            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM dirs WHERE root=?", (key,))
+                batch = []
+                sql = (
+                    "INSERT OR REPLACE INTO dirs (root, rel, mtime, file_count)"
+                    " VALUES (?,?,?,?)"
+                )
+                for row in iter_rows():
+                    batch.append(row)
+                    if len(batch) >= 5000:
+                        conn.executemany(sql, batch)
+                        batch.clear()
+                if batch:
+                    conn.executemany(sql, batch)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             checkpoint(conn)
 
     def clear(self) -> None:
@@ -291,10 +304,13 @@ class IncrementalScan:
         # unchanged (adding or removing an entry bumps it), so the cached tree
         # is an exact map of the directories that exist.
         self._children: dict[str, list[str]] = {}
+        self._children_by_name: dict[str, dict[str, str]] = {}
         for key in snapshot:
             parent = dir_key(os.path.dirname(key))
             if parent != key:
+                child_name = os.path.basename(key)
                 self._children.setdefault(parent, []).append(key)
+                self._children_by_name.setdefault(parent, {})[os.path.normcase(child_name)] = key
 
     # -- helpers ---------------------------------------------------------
     def _raise_if_canceled(self) -> None:
@@ -335,15 +351,20 @@ class IncrementalScan:
         except OSError:
             return
         files = 0
+        parent_key = dir_key(path)
+        known_children = self._children_by_name.get(parent_key, {})
         try:
             with os.scandir(path) as iterator:
                 for entry in iterator:
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.name not in QUARANTINE_FOLDERS:
-                                # Children keep their own mtimes, so an
-                                # unchanged child is still reused.
-                                self._visit(entry.path, out)
+                            if entry.name in QUARANTINE_FOLDERS:
+                                continue
+                            child_key = known_children.get(os.path.normcase(entry.name))
+                            if child_key is not None:
+                                self._visit(child_key, out)
+                            else:
+                                self._scan_dir(entry.path, out)
                         elif entry.is_file(follow_symlinks=False):
                             self._record_entry(entry, out)
                             files += 1

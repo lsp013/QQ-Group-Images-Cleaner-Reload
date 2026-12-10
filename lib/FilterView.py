@@ -43,7 +43,7 @@ from qfluentwidgets import (
     TransparentToolButton,
 )
 
-from lib import categories, nsfw, screenshots
+from lib import categories, nsfw, screenshots, thumbs
 from lib.widgets import FloatSpin
 from lib.workers import CategoryWorker, NsfwWorker, ScreenshotWorker
 
@@ -69,7 +69,20 @@ SORT_LABELS = {
     SORT_SIZE_DESC: "sort_size_desc",
     SORT_SIZE_ASC: "sort_size_asc",
 }
-PER_PAGE_CHOICES = (20, 40, 60, 80, 100)
+PER_PAGE_CHOICES = (20, 50, 100, 500, 1000)
+
+# Buttons sit in four stacked rows above the grid, so every pixel they take is
+# a pixel of thumbnail the user loses.  26 px still fits the Fluent text without
+# clipping and gives roughly one extra row of thumbnails per column.
+COMPACT_BUTTON_HEIGHT = 26
+COMPACT_COMBO_HEIGHT = 26
+
+
+def _compact(widget, height: int = COMPACT_BUTTON_HEIGHT):
+    """Shrink a control to ``height`` so the thumbnail area gets the space."""
+
+    widget.setFixedHeight(height)
+    return widget
 
 
 class FilterColumn(SimpleCardWidget):
@@ -84,8 +97,8 @@ class FilterColumn(SimpleCardWidget):
 
     # Fill a page in batches once it grows past CARD_SYNC_LIMIT, matching the
     # main preview so neither side freezes while decoding thumbnails.
-    CARD_BATCH = 10
-    CARD_SYNC_LIMIT = 24
+    CARD_BATCH = 8
+    CARD_SYNC_LIMIT = 8
 
     def __init__(self, accent: QColor, parent=None):
         super().__init__(parent)
@@ -102,11 +115,11 @@ class FilterColumn(SimpleCardWidget):
         self.card_factory = None
 
         self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(14, 12, 14, 12)
-        self.layout.setSpacing(8)
+        self.layout.setContentsMargins(8, 6, 8, 6)
+        self.layout.setSpacing(5)
 
         header = QHBoxLayout()
-        header.setSpacing(8)
+        header.setSpacing(6)
         self.dot = BodyLabel("\u25cf", self)
         self.dot.setTextColor(accent, accent)
         self.title_label = StrongBodyLabel("", self)
@@ -118,52 +131,60 @@ class FilterColumn(SimpleCardWidget):
         self.layout.addLayout(header)
 
         # Sorting and page size must be reachable from inside the filter too:
-        # otherwise "largest first" and "100 per page" only exist in the normal
+        # otherwise "largest first" and "1000 per page" only exist in the normal
         # preview, which is hidden while filtering.
+        #
+        # Each column keeps its own page size on purpose: the flagged side is
+        # usually where the user works, so it can run at 100 while the other
+        # side stays at 20.
         self.sort_label = CaptionLabel("", self)
-        self.sort_combo = ComboBox(self)
+        self.sort_combo = _compact(ComboBox(self), COMPACT_COMBO_HEIGHT)
         for data in SORT_KEYS:
             self.sort_combo.addItem(data, userData=data)
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         self.per_page_label = CaptionLabel("", self)
-        self.per_page_combo = ComboBox(self)
+        self.per_page_combo = _compact(ComboBox(self), COMPACT_COMBO_HEIGHT)
         for value in PER_PAGE_CHOICES:
             self.per_page_combo.addItem(str(value), userData=value)
         self.per_page_combo.currentIndexChanged.connect(self._on_per_page_changed)
 
+        # How many pages the current page size produces, on the same line as the
+        # picker that changes it (it used to own a whole row).
+        self.pages_hint = CaptionLabel("", self)
+
         view_row = QHBoxLayout()
-        view_row.setSpacing(6)
+        view_row.setSpacing(5)
         view_row.addWidget(self.sort_label)
         view_row.addWidget(self.sort_combo)
-        view_row.addSpacing(8)
+        view_row.addSpacing(6)
         view_row.addWidget(self.per_page_label)
         view_row.addWidget(self.per_page_combo)
+        view_row.addSpacing(6)
+        view_row.addWidget(self.pages_hint)
         view_row.addStretch(1)
         self.layout.addLayout(view_row)
 
-        # How many pages the current page size produces, right under the
-        # picker that changes it.
-        self.pages_hint = CaptionLabel("", self)
-        self.layout.addWidget(self.pages_hint)
-
         # Save mode: exactly one of move / copy is lit at a time.
         self.save_mode = SAVE_MOVE
-        self.save_mode_switch = SegmentedWidget(self)
+        self.save_mode_switch = _compact(SegmentedWidget(self), COMPACT_BUTTON_HEIGHT)
         self.save_mode_switch.addItem(SAVE_MOVE, "移动")
         self.save_mode_switch.addItem(SAVE_COPY, "复制")
         self.save_mode_switch.setCurrentItem(SAVE_MOVE)
         self.save_mode_switch.currentItemChanged.connect(self._on_save_mode_changed)
-        self.save_button = PushButton(FIF.SAVE, "", self)
+        self.save_button = _compact(PushButton(FIF.SAVE, "", self))
         self.save_button.clicked.connect(self.request_save)
-        self.whitelist_button = PushButton(FIF.ACCEPT, "", self)
+        # Whitelisting acts on what the user selected, not on the whole column.
+        self.whitelist_button = _compact(PushButton(FIF.ACCEPT, "", self))
         self.whitelist_button.clicked.connect(self.request_whitelist)
+        self.unwhitelist_button = _compact(PushButton(FIF.REMOVE_FROM, "", self))
+        self.unwhitelist_button.clicked.connect(self.request_unwhitelist)
 
         actions = QHBoxLayout()
-        actions.setSpacing(6)
-        self.select_all_button = PushButton("", self)
-        self.clear_button = PushButton("", self)
-        self.delete_button = PrimaryPushButton("", self)
-        self.delete_kind_button = PushButton("", self)
+        actions.setSpacing(4)
+        self.select_all_button = _compact(PushButton("", self))
+        self.clear_button = _compact(PushButton("", self))
+        self.delete_button = _compact(PrimaryPushButton("", self))
+        self.delete_kind_button = _compact(PushButton("", self))
         self.select_all_button.clicked.connect(self.select_all)
         self.clear_button.clicked.connect(self.clear_selection)
         self.delete_button.clicked.connect(self.request_delete)
@@ -180,12 +201,21 @@ class FilterColumn(SimpleCardWidget):
         # Saving lives on its own row: six buttons on one line squeeze the
         # labels down at the 980 px minimum window width.
         save_row = QHBoxLayout()
-        save_row.setSpacing(6)
+        save_row.setSpacing(4)
         save_row.addWidget(self.save_mode_switch)
         save_row.addWidget(self.save_button)
-        save_row.addWidget(self.whitelist_button)
         save_row.addStretch(1)
         self.layout.addLayout(save_row)
+
+        # Whitelisting needs its own row as well: "加入白名单" + "移出白名单" next
+        # to 保存 clipped their labels at the two-column width (checked by
+        # tests/column_ink_check.py).
+        whitelist_row = QHBoxLayout()
+        whitelist_row.setSpacing(4)
+        whitelist_row.addWidget(self.whitelist_button)
+        whitelist_row.addWidget(self.unwhitelist_button)
+        whitelist_row.addStretch(1)
+        self.layout.addLayout(whitelist_row)
 
         self.scroll_area = ScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
@@ -195,8 +225,8 @@ class FilterColumn(SimpleCardWidget):
         self.scroll_widget = QWidget(self.scroll_area)
         self.flow_layout = FlowLayout(self.scroll_widget, needAni=False, isTight=True)
         self.flow_layout.setContentsMargins(2, 2, 2, 2)
-        self.flow_layout.setHorizontalSpacing(8)
-        self.flow_layout.setVerticalSpacing(8)
+        self.flow_layout.setHorizontalSpacing(6)
+        self.flow_layout.setVerticalSpacing(6)
         self.scroll_area.setWidget(self.scroll_widget)
         self.layout.addWidget(self.scroll_area, 1)
 
@@ -345,6 +375,7 @@ class FilterColumn(SimpleCardWidget):
     def refresh(self):
         if self.app is None:
             return
+        self._render_token = getattr(self, "_render_token", 0) + 1
         self.clear_cards()
         self.selected_paths &= {record.path for record in self.records}
         self.count_label.setText(self.app.i18n("filter_count", count=len(self.records)))
@@ -352,9 +383,8 @@ class FilterColumn(SimpleCardWidget):
         rows = self.page_records()
         # Same batching as the main preview: a 100-per-page column would
         # otherwise decode every thumbnail inside one event-loop turn.
-        self._render_token = getattr(self, "_render_token", 0) + 1
         token = self._render_token
-        pending = list(rows)
+        pending = rows
         if len(pending) <= self.CARD_SYNC_LIMIT:
             self._add_cards(pending)
             self._finish_refresh()
@@ -488,7 +518,9 @@ class FilterColumn(SimpleCardWidget):
         self.clear_button.setEnabled(count > 0)
         self.delete_kind_button.setEnabled(bool(self.records))
         self.save_button.setEnabled(bool(self.records))
-        self.whitelist_button.setEnabled(bool(self.records))
+        # Whitelist actions follow the selection, not the column.
+        self.whitelist_button.setEnabled(count > 0)
+        self.unwhitelist_button.setEnabled(count > 0)
         self.select_all_button.setEnabled(bool(self.records))
 
     def request_delete(self):
@@ -529,11 +561,33 @@ class FilterColumn(SimpleCardWidget):
             self.app.save_images_to_folder(paths, copy=self.save_mode == SAVE_COPY)
 
     def request_whitelist(self):
-        """Whitelist every image in this column, whole column not one page."""
+        """Whitelist the **selected** images only.
 
-        paths = [record.path for record in self.records]
+        It used to whitelist the whole column, which made "add to whitelist"
+        indistinguishable from "keep everything here" and filled the list with
+        pictures the user never chose.  Selecting nothing disables the button.
+        """
+
+        paths = self.selected_paths_ordered()
         if paths:
             self.app.whitelist_paths(paths)
+
+    def request_unwhitelist(self):
+        """Take the **selected** images off the whitelist again."""
+
+        paths = self.selected_paths_ordered()
+        if paths:
+            self.app.unwhitelist_paths(paths)
+
+    def selected_paths_ordered(self) -> list[str]:
+        """Selected paths in the column's own order, limited to this column."""
+
+        known = {record.path for record in self.records}
+        return [
+            record.path
+            for record in self.sorted_records(self.records)
+            if record.path in self.selected_paths and record.path in known
+        ]
 
     def _is_whitelisted(self, path: str) -> bool:
         book = getattr(self.app, "whitelist", None)
@@ -548,6 +602,9 @@ class FilterColumn(SimpleCardWidget):
         self.delete_kind_button.setText(self.app.i18n("selection_delete_kind"))
         self.save_button.setText(self.app.i18n("save_to_folder"))
         self.whitelist_button.setText(self.app.i18n("whitelist_add"))
+        self.unwhitelist_button.setText(self.app.i18n("whitelist_remove"))
+        self.whitelist_button.setToolTip(self.app.i18n("whitelist_add_tip"))
+        self.unwhitelist_button.setToolTip(self.app.i18n("whitelist_remove_tip"))
         self.save_mode_switch.setItemText("move", self.app.i18n("save_move"))
         self.save_mode_switch.setItemText("copy", self.app.i18n("save_copy"))
         self.sort_label.setText(self.app.i18n("sort_by"))
@@ -561,12 +618,40 @@ class FilterColumn(SimpleCardWidget):
         self.update_buttons()
 
     def drop_paths(self, paths):
+        """Remove cards for ``paths`` without rebuilding the page.
+
+        Deleting used to call ``refresh()``, which destroyed every card and
+        re-decoded the whole page -- that is the stutter the user reported.
+        Now only the affected cards are detached and the layout is recomputed
+        once, so deleting ten files from a 1000-card page costs ten widgets.
+        """
+
         removed = set(paths)
         if not removed:
             return
         self.records = [record for record in self.records if record.path not in removed]
         self.selected_paths -= removed
-        self.refresh()
+
+        for card in list(self.cards):
+            if card.record.path not in removed:
+                continue
+            self.flow_layout.removeWidget(card)
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+            self.cards.remove(card)
+            thumbs.forget(card.record.path)
+
+        if not self.cards and self.records:
+            # The page just lost every card: step back one page instead of
+            # leaving the user on a blank sheet.
+            self.current_page = max(1, min(self.current_page, self.total_pages()))
+            self.refresh()
+            return
+
+        self.layout_cards()
+        self._sync_page_controls()
+        self.apply_selection()
 
 
 class FilterModeView(QWidget):
@@ -611,19 +696,19 @@ class FilterModeView(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(10)
+        outer.setSpacing(6)
 
         # Row 1: leave, title, detector, model + thresholds, run controls.
         bar = QHBoxLayout()
-        bar.setSpacing(8)
-        self.back_button = PushButton(FIF.RETURN, "", self)
+        bar.setSpacing(6)
+        self.back_button = _compact(PushButton(FIF.RETURN, "", self))
         self.back_button.clicked.connect(self.exitRequested.emit)
         self.title_label = SubtitleLabel("", self)
-        self.mode_combo = ComboBox(self)
+        self.mode_combo = _compact(ComboBox(self), COMPACT_COMBO_HEIGHT)
         for mode in self.MODE_ORDER:
             self.mode_combo.addItem("", userData=mode)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-        self.model_combo = ComboBox(self)
+        self.model_combo = _compact(ComboBox(self), COMPACT_COMBO_HEIGHT)
         self.model_combo.addItem("", userData=nsfw.MODEL_BOTH)
         self.model_combo.addItem("", userData=nsfw.MODEL_NUDENET)
         self.model_combo.addItem("", userData=nsfw.MODEL_ANIME)
@@ -645,9 +730,9 @@ class FilterModeView(QWidget):
         self.ratio_spin.setRange(categories.LONG_RATIO_MIN, categories.LONG_RATIO_MAX)
         self.ratio_spin.setValue(categories.LONG_DEFAULT_RATIO)
         self.ratio_spin.valueChanged.connect(self._on_policy_changed)
-        self.start_button = PrimaryPushButton(FIF.PLAY, "", self)
+        self.start_button = _compact(PrimaryPushButton(FIF.PLAY, "", self))
         self.start_button.clicked.connect(self.start_scan)
-        self.stop_button = PushButton(FIF.CANCEL, "", self)
+        self.stop_button = _compact(PushButton(FIF.CANCEL, "", self))
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_scan)
 
@@ -664,7 +749,7 @@ class FilterModeView(QWidget):
         outer.addLayout(bar)
 
         bar1b = QHBoxLayout()
-        bar1b.setSpacing(8)
+        bar1b.setSpacing(6)
         bar1b.addSpacing(40)
         bar1b.addWidget(self.model_combo)
         bar1b.addSpacing(6)
@@ -682,14 +767,14 @@ class FilterModeView(QWidget):
 
         # Row 2: progress, status, summary, batch actions.
         bar2 = QHBoxLayout()
-        bar2.setSpacing(8)
+        bar2.setSpacing(6)
         self.progress_bar = ProgressBar(self)
         self.progress_bar.setRange(0, 100)
-        self.progress_bar.setFixedWidth(240)
+        self.progress_bar.setFixedWidth(180)
         self.status_label = CaptionLabel("", self)
         self.summary_label = CaptionLabel("", self)
-        self.select_all_button = PushButton("", self)
-        self.clear_button = PushButton("", self)
+        self.select_all_button = _compact(PushButton("", self))
+        self.clear_button = _compact(PushButton("", self))
         self.select_all_button.clicked.connect(self.select_all)
         self.clear_button.clicked.connect(self.clear_selection)
         bar2.addWidget(self.progress_bar)
@@ -701,14 +786,13 @@ class FilterModeView(QWidget):
         outer.addLayout(bar2)
 
         columns = QHBoxLayout()
-        columns.setSpacing(12)
+        columns.setSpacing(8)
         self.nsfw_column = FilterColumn(QColor(220, 60, 60), self)
         self.sfw_column = FilterColumn(QColor(46, 160, 67), self)
         for column in self.columns():
             column.openRequested.connect(app.open_path)
             column.contextRequested.connect(self.show_context_menu)
             column.on_sort_changed = self._on_column_sort_changed
-            column.on_per_page_changed = self._on_column_per_page_changed
         columns.addWidget(self.nsfw_column, 1)
         columns.addWidget(self.sfw_column, 1)
         outer.addLayout(columns, 1)
@@ -721,10 +805,9 @@ class FilterModeView(QWidget):
             if column.sort_key != key:
                 column.set_sort_key(key)
 
-    def _on_column_per_page_changed(self, value):
-        for column in self.columns():
-            if column.per_page != value:
-                column.set_per_page(value)
+    # Page size is deliberately *not* shared: each column keeps its own value,
+    # so the side the user is working on can run at 100 while the other stays
+    # at 20.
 
     # ------------------------------------------------------------------
     # Policy (model + thresholds), persisted through the app's QSettings
@@ -898,14 +981,14 @@ class FilterModeView(QWidget):
             return
         self.mode = mode
         self._apply_mode_controls()
-        self.update_language()
-        self.update_summary()
-        # Scores belong to the category that produced them; drop them rather
-        # than mixing a capture score into a text run.
+        # Clear old results before refreshing cards: the prior policy may have
+        # a different type (for example NSFW policy vs. category policy).
         self.hits = {}
         self.policy = None
         for column in self.columns():
             column.set_records([], self.app, self.card_factory)
+        self.update_language()
+        self.update_summary()
 
     def _on_policy_changed(self, *_args):
         settings = self._settings()

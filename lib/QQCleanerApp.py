@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from PySide6.QtCore import (
     QEvent,
     QPoint,
     QRect,
+    QRunnable,
     QSettings,
     QSize,
     Qt,
@@ -87,7 +89,13 @@ from lib.nsfw import (
     make_policy as nsfw_default_policy,
 )
 from lib.scan_cache import DEFAULT_SCAN_CACHE_PATH, ScanCache, describe_age
-from lib.thumbs import load_thumbnail
+from lib.thumbs import (
+    cached_thumbnail,
+    cached_thumbnail_image,
+    forget as forget_thumbnail,
+    peek_thumbnail,
+    pixmap_from_image,
+)
 from lib.whitelist import DEFAULT_WHITELIST_PATH, Whitelist
 from lib.widgets import MonthCombo, YearCombo
 from lib.workers import DeleteWorker, MoveWorker, ScanWorker
@@ -428,7 +436,7 @@ class ThumbnailCard(CardWidget):
     def __init__(
         self,
         record: FileRecord,
-        pixmap: QPixmap,
+        pixmap: QPixmap | None,
         parent=None,
         subtitle: str = "",
         subtitle_color: QColor | None = None,
@@ -449,14 +457,9 @@ class ThumbnailCard(CardWidget):
         image_label = ImageLabel(self)
         image_label.setFixedSize(138, 122)
         image_label.setBorderRadius(6, 6, 6, 6)
-        image_label.setPixmap(
-            pixmap.scaled(
-                138,
-                122,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        )
+        self.image_label = image_label
+        if pixmap is not None and not pixmap.isNull():
+            self.set_thumbnail(pixmap)
         layout.addWidget(image_label, 0, Qt.AlignmentFlag.AlignCenter)
 
         file_name = os.path.basename(record.path)
@@ -480,6 +483,20 @@ class ThumbnailCard(CardWidget):
         self._overlay = SelectionOverlay(self)
         self._overlay.setGeometry(self.rect())
         self._overlay.raise_()
+
+    def set_thumbnail(self, pixmap: QPixmap):
+        """Paint the decoded pixels; the card exists before the decode finishes."""
+
+        if pixmap is None or pixmap.isNull():
+            return
+        self.image_label.setPixmap(
+            pixmap.scaled(
+                138,
+                122,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
 
     def set_whitelisted(self, whitelisted: bool):
         """Draw a green ring for images the user put on the whitelist."""
@@ -528,17 +545,57 @@ class ThumbnailCard(CardWidget):
         self.menuRequested.emit(self.record.path, event.globalPos())
 
 
+class ThumbnailJob(QRunnable):
+    """Decode one thumbnail on a worker thread and hand the image back."""
+
+    def __init__(self, panel, path: str):
+        super().__init__()
+        self._panel = panel
+        self._path = path
+        self.setAutoDelete(True)
+
+    def run(self):  # noqa: D401 - QRunnable entry point
+        image = cached_thumbnail_image(self._path)
+        if image is None or image.isNull():
+            return
+        try:
+            self._panel.thumbnailReady.emit(self._path, image)
+        except RuntimeError:
+            # The panel was destroyed while the decode was in flight.
+            pass
+
+
 class PreviewPanel(SimpleCardWidget):
     # Cards are decoded and built in batches of CARD_BATCH once a page holds
     # more than CARD_SYNC_LIMIT images, so a 100-per-page view no longer blocks
     # the window for a second while it fills up.
-    CARD_BATCH = 10
-    CARD_SYNC_LIMIT = 24
+    CARD_BATCH = 8
+    CARD_SYNC_LIMIT = 8
+    # 1000 cards is a lot, but the LRU thumbnail cache plus batched filling
+    # keeps it usable; the old ceiling of 100 forced a lot of page flipping.
+    PER_PAGE_CHOICES = (20, 50, 100, 500, 1000)
+    # Cards are built in chunks so one event-loop turn never blocks for long;
+    # their pixels are decoded on worker threads and painted as they arrive.
+    CARD_CHUNK = 24
+    # Milliseconds of card building allowed per event-loop turn.  20 ms is
+    # about one frame: big pages fill in progressively instead of freezing the
+    # window for a second per chunk.
+    CARD_BUDGET_MS = 26
+    # Grid geometry of one thumbnail card, mirroring ThumbnailCard.setFixedSize
+    # and the flow layout's spacing/margins.
+    CARD_W = 154
+    CARD_H = 182
+    CARD_SPACING = 10
+    CARD_MARGIN = 4
+    THUMB_THREADS = 4
+
+    thumbnailReady = Signal(str, object)
 
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.app = app
         self.records: list[FileRecord] = []
+        self.all_records: list[FileRecord] = []
         self.current_year: int | None = None
         self.current_month: int | None = None
         self.title_override: str | None = None
@@ -558,6 +615,13 @@ class PreviewPanel(SimpleCardWidget):
         self._band_origin = QPoint()
         self._base_selection: set[str] = set()
 
+        # Thumbnail decoding runs off the GUI thread; a card is inserted with an
+        # empty label and filled in when its decode lands.
+        self._cards_by_path: dict[str, ThumbnailCard] = {}
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(self.THUMB_THREADS)
+        self.thumbnailReady.connect(self._on_thumbnail_ready)
+
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(16, 16, 16, 16)
         self.layout.setSpacing(10)
@@ -570,10 +634,14 @@ class PreviewPanel(SimpleCardWidget):
         control_layout.setVerticalSpacing(8)
         self.per_page_label = CaptionLabel("", self)
         self.items_per_page_combo = ComboBox(self)
-        for value in (20, 40, 60, 80, 100):
+        for value in self.PER_PAGE_CHOICES:
             self.items_per_page_combo.addItem(str(value), userData=value)
         self.items_per_page_combo.setCurrentIndex(0)
-        self.items_per_page_combo.currentIndexChanged.connect(self.refresh)
+        # Page size changes start over at page 1; keeping the old index would
+        # land the user in the middle of a re-paginated set.
+        self.items_per_page_combo.currentIndexChanged.connect(
+            self._on_per_page_changed
+        )
 
         self.sort_label = CaptionLabel("", self)
         self.sort_combo = ComboBox(self)
@@ -677,13 +745,89 @@ class PreviewPanel(SimpleCardWidget):
         month: int | None,
         title_override: str | None = None,
     ):
-        self.all_records = [record for record in records if record.is_image]
+        new_records = [record for record in records if record.is_image]
+        if (
+            year == self.current_year
+            and month == self.current_month
+            and title_override == self.title_override
+            and [record.path for record in new_records]
+            == [record.path for record in self.all_records]
+        ):
+            # Same month, same images: nothing to rebuild.  Deleting used to
+            # come through here and re-decode the whole page, which is the
+            # stutter; drop_paths() already removed just the affected cards.
+            return
+        self.all_records = new_records
         self.records = list(self.all_records)
         self.current_year = year
         self.current_month = month
         self.title_override = title_override
         self.current_page = 1
         self.refresh()
+
+    def _on_per_page_changed(self, _index: int):
+        self.current_page = 1
+        self.refresh()
+
+    def drop_paths(self, paths) -> bool:
+        """Remove just the cards for ``paths`` and refill the page in place.
+
+        Returns ``True`` when something was actually removed.  This is the
+        non-stuttering path used after a delete: no thumbnail is re-decoded,
+        no record list is re-sorted, and only the freed slots are topped up.
+        """
+
+        removed = set(paths)
+        if not removed:
+            return False
+        before = len(self.all_records)
+        self.all_records = [
+            record for record in self.all_records if record.path not in removed
+        ]
+        if len(self.all_records) == before:
+            return False
+        self.records = [record for record in self.records if record.path not in removed]
+        self.selected_paths -= removed
+        if self._anchor_path in removed:
+            self._anchor_path = None
+
+        for card in list(self.cards):
+            if card.record.path not in removed:
+                continue
+            self.flow_layout.removeWidget(card)
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+            self.cards.remove(card)
+            self._cards_by_path.pop(card.record.path, None)
+            forget_thumbnail(card.record.path)
+
+        per_page = self.items_per_page_combo.currentData() or 20
+        ordered = self.sorted_records(self.records)
+        total_pages = max((len(ordered) + per_page - 1) // per_page, 1)
+        if self.current_page > total_pages:
+            # The page the user was on no longer exists; a full refresh is the
+            # only correct answer and it only happens once.
+            self.current_page = total_pages
+            self.refresh()
+            return True
+
+        if len(self.cards) < per_page:
+            start = (self.current_page - 1) * per_page
+            present = {card.record.path for card in self.cards}
+            missing = [
+                record
+                for record in ordered[start : start + per_page]
+                if record.path not in present
+            ]
+            if missing:
+                self._add_cards(missing[: per_page - len(self.cards)])
+
+        self.layout_thumbnails()
+        self.update_page_controls(total_pages)
+        self._apply_selection_to_cards()
+        self.update_selection_ui()
+        return True
 
     def current_key(self) -> tuple[int, int] | None:
         if self.current_year is None or self.current_month is None:
@@ -734,54 +878,124 @@ class PreviewPanel(SimpleCardWidget):
         start = (self.current_page - 1) * per_page
         end = start + per_page
         # Building a full page of cards in one go means one hundred decodes in
-        # a single event-loop turn, which reads as a freeze.  Small pages stay
-        # synchronous; big pages are filled a batch at a time so the window
-        # keeps painting.
-        self._render_token = getattr(self, "_render_token", 0) + 1
+        # a single event-loop turn, which reads as a freeze.  The page is filled
+        # in chunks of CARD_CHUNK and every thumbnail is decoded on a worker
+        # thread, so even 1000 cards keep the window responsive.
         token = self._render_token
-        pending = list(records[start:end])
+        pending = records[start:end]
         if len(pending) <= self.CARD_SYNC_LIMIT:
-            self._add_cards(pending)
+            self._add_cards(pending, async_decode=False)
             self._finish_refresh(total_pages)
         else:
             self.update_page_controls(total_pages)
             self._fill_cards(pending, token, total_pages)
 
-    def _add_cards(self, records):
+    def _add_cards(self, records, async_decode=True):
         for record in records:
-            pixmap = load_thumbnail(record.path)
-            if pixmap.isNull():
-                continue
+            self._add_card(record, async_decode)
 
-            subtitle = ""
-            subtitle_color = None
-            card = ThumbnailCard(
-                record,
-                pixmap,
-                self.scroll_widget,
-                subtitle=subtitle,
-                subtitle_color=subtitle_color,
-            )
-            card.selection_host = self
-            card.openRequested.connect(self.app.open_path)
-            card.menuRequested.connect(self.show_context_menu)
-            if record.path in self.app.whitelist:
-                card.set_whitelisted(True)
-            self.flow_layout.addWidget(card)
-            card.show()
-            self.cards.append(card)
+    def _add_card(self, record, async_decode=True, index=None):
+        if async_decode:
+            # Only reuse pixels that are already decoded; anything else is
+            # fetched in the background so the card can appear right away.
+            pixmap = peek_thumbnail(record.path)
+            needs_decode = pixmap is None
+        else:
+            pixmap = cached_thumbnail(record.path)
+            needs_decode = False
+            if pixmap.isNull():
+                return
+
+        card = ThumbnailCard(
+            record,
+            pixmap,
+            self.scroll_widget,
+            subtitle="",
+            subtitle_color=None,
+        )
+        card.selection_host = self
+        card.openRequested.connect(self.app.open_path)
+        card.menuRequested.connect(self.show_context_menu)
+        if record.path in self.app.whitelist:
+            card.set_whitelisted(True)
+        self.flow_layout.addWidget(card)
+        if index is not None:
+            # Place the card on its final grid cell right away.  Waiting for
+            # the flow layout to activate costs a full O(n) geometry pass per
+            # turn, which is what made a 1000-card page crawl.
+            self._place_card(card, index)
+        card.show()
+        self.cards.append(card)
+        self._cards_by_path[record.path] = card
+        if needs_decode:
+            self._thumb_pool.start(ThumbnailJob(self, record.path))
+
+    def _grid_columns(self):
+        """Columns the flow layout will use at the current viewport width."""
+
+        width = max(self.scroll_area.viewport().width() - 8, 64)
+        pitch = self.CARD_W + self.CARD_SPACING
+        span = width - 2 * self.CARD_MARGIN + self.CARD_SPACING
+        return width, max(1, span // pitch)
+
+    def _page_height(self, count):
+        _width, columns = self._grid_columns()
+        rows = max(1, (count + columns - 1) // columns)
+        return (
+            2 * self.CARD_MARGIN
+            + rows * self.CARD_H
+            + (rows - 1) * self.CARD_SPACING
+        )
+
+    def _place_card(self, card, index):
+        _width, columns = self._grid_columns()
+        col = index % columns
+        row = index // columns
+        card.setGeometry(
+            self.CARD_MARGIN + col * (self.CARD_W + self.CARD_SPACING),
+            self.CARD_MARGIN + row * (self.CARD_H + self.CARD_SPACING),
+            self.CARD_W,
+            self.CARD_H,
+        )
+
+    def _on_thumbnail_ready(self, path: str, image):
+        """GUI-thread slot: a worker finished decoding one thumbnail."""
+
+        card = self._cards_by_path.get(path)
+        if card is None:
+            return
+        card.set_thumbnail(pixmap_from_image(path, image))
 
     def _fill_cards(self, pending, token, total_pages):
         if token != getattr(self, "_render_token", 0):
             return
-        batch, rest = pending[: self.CARD_BATCH], pending[self.CARD_BATCH :]
-        self._add_cards(batch)
+        # Give the scroll area its final height up front.  Cards are then
+        # placed on their grid cell by hand, so neither the flow layout nor the
+        # scroll area is re-activated once per turn -- the O(n^2) behaviour
+        # that made 1000-per-page fill for half a minute.
+        if getattr(self, "_fill_token", None) != token:
+            self._fill_token = token
+            width, _columns = self._grid_columns()
+            height = max(self._page_height(len(pending) + len(self.cards)), 64)
+            self.scroll_widget.resize(width, height)
+            self.flow_layout.setGeometry(QRect(0, 0, width, height))
+
+        # Build for a fixed time slice instead of a fixed card count.  A card
+        # costs 5-12 ms once the page is deep, so "24 cards" meant a 300 ms
+        # freeze per turn at 1000 per page.  Twenty milliseconds is about one
+        # frame: the page fills in the background while scrolling stays alive.
+        deadline = time.perf_counter() + self.CARD_BUDGET_MS / 1000.0
+        index = 0
+        while index < len(pending):
+            self._add_card(pending[index], index=len(self.cards))
+            index += 1
+            if time.perf_counter() >= deadline:
+                break
+        rest = pending[index:]
         if rest:
-            # Lay out what exists so far, otherwise the first batch sits at
-            # (0, 0) and paints on top of itself while the rest arrives.
-            self.layout_thumbnails()
             QTimer.singleShot(0, lambda: self._fill_cards(rest, token, total_pages))
             return
+        self._fill_token = None
         self._finish_refresh(total_pages)
 
     def _finish_refresh(self, total_pages):
@@ -810,7 +1024,7 @@ class PreviewPanel(SimpleCardWidget):
         count = len(self.selected_paths)
         self.selection_label.setText(self.app.i18n("selection_count", count=count))
         has_selection = count > 0
-        self.delete_selection_button.setEnabled(has_selection)
+        self.delete_selection_button.setEnabled(has_selection and not self.app.is_scanning)
         self.clear_selection_button.setEnabled(has_selection)
         self.select_all_button.setEnabled(bool(self.cards))
 
@@ -1007,6 +1221,10 @@ class PreviewPanel(SimpleCardWidget):
         )
 
     def clear_thumbnails(self):
+        self._render_token = getattr(self, "_render_token", 0) + 1
+        # Any decode still in flight has nothing to paint into now.
+        self._cards_by_path.clear()
+        self.cards.clear()
         while self.flow_layout.count():
             item = self.flow_layout.takeAt(0)
             widget = item.widget() if hasattr(item, "widget") else item
@@ -1159,6 +1377,13 @@ class QQCleanerApp(FluentWidget):
         self.thread_pool = QThreadPool.globalInstance()
         self.scan_cache = ScanCache(DEFAULT_SCAN_CACHE_PATH)
         self.whitelist = Whitelist(DEFAULT_WHITELIST_PATH)
+        # Older builds whitelisted a whole column from one button, so the
+        # stored list is full of images that were never picked.  Clear it once
+        # on first launch of 0.0.2; the setting makes this a one-shot.
+        self.legacy_whitelist_cleared = 0
+        if not self.settings.value("whitelist_selection_reset", False, type=bool):
+            self.legacy_whitelist_cleared = self.whitelist.clear()
+            self.settings.setValue("whitelist_selection_reset", True)
 
         self.time_policy = self.settings.value("time_policy", TIME_POLICY_EARLIEST)
         if self.time_policy not in (TIME_POLICY_EARLIEST, TIME_POLICY_MODIFIED):
@@ -1171,6 +1396,14 @@ class QQCleanerApp(FluentWidget):
         self.setup_ui()
         self.update_ui_language()
         self.restore_folder_path()
+        if self.legacy_whitelist_cleared:
+            InfoBar.info(
+                self.i18n("whitelist_title"),
+                self.i18n("whitelist_cleared", count=self.legacy_whitelist_cleared),
+                duration=6000,
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+            )
 
     def i18n(self, key: str, *args, **kwargs) -> str:
         text = I18N_STRINGS[self.lang].get(key, key)
@@ -1577,14 +1810,19 @@ class QQCleanerApp(FluentWidget):
             return False
         try:
             age = self.scan_cache.age_seconds(self.root_path)
+            cache_started = time.perf_counter()
             records = self.scan_cache.load(self.root_path)
+            self.cache_view_load_ms = (time.perf_counter() - cache_started) * 1000.0
         except Exception:
+            self.cache_view_load_ms = None
             return False
         if not records:
             return False
 
         self.records = records
+        group_started = time.perf_counter()
         self.refresh_groups()
+        self.cache_view_group_ms = (time.perf_counter() - group_started) * 1000.0
         self.delete_button.setEnabled(bool(self.records))
         self.nsfw_button.setEnabled(bool(self.records))
         total_size = sum(record.size for record in self.records)
@@ -1597,6 +1835,7 @@ class QQCleanerApp(FluentWidget):
                 size=format_size(total_size),
             )
         )
+        self.cache_view_ready_ms = (time.perf_counter() - cache_started) * 1000.0
         InfoBar.success(
             self.i18n("cache_loaded_title"),
             self.i18n(
@@ -1682,7 +1921,9 @@ class QQCleanerApp(FluentWidget):
             )
             return
 
-        self.clear_results()
+        # Keep the last completed result visible while a fresh scan runs. This
+        # improves time-to-use without treating the cached view as refreshed;
+        # the scanning status remains visible and destructive actions are disabled.
         self.is_scanning = True
         self.set_busy(True)
         self.scan_button.setText(self.i18n("cancel_scan_btn"))
@@ -1690,11 +1931,18 @@ class QQCleanerApp(FluentWidget):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress_percent_label.setText("0%")
-        self.status_label.setText(self.i18n("status_scanning"))
+        self.status_label.setText(
+            self.i18n("status_scanning_cached" if self.records else "status_scanning")
+        )
 
-        worker = ScanWorker(self.root_path, str(DEFAULT_SCAN_CACHE_PATH))
+        # Incremental validation was slower than a full pass on the real large
+        # QQ corpus and can miss in-place overwrites when directory mtimes stay
+        # unchanged. Keep cache replay for instant display, but verify fully.
+        worker = ScanWorker(self.root_path, str(DEFAULT_SCAN_CACHE_PATH), incremental=False)
+        worker.used_cached_data = bool(self.records)
         worker.signals.progress.connect(self.update_progress)
         worker.signals.finished.connect(self.finish_scan)
+        worker.signals.timing.connect(self._record_scan_timing)
         worker.signals.canceled.connect(self.finish_scan_canceled)
         worker.signals.error.connect(self.handle_scan_error)
         self.current_worker = worker
@@ -1710,6 +1958,31 @@ class QQCleanerApp(FluentWidget):
         self.progress.setRange(0, total)
         self.progress.setValue(current)
         self.progress_percent_label.setText(format_progress_percent(current, total))
+
+    @staticmethod
+    def _append_scan_timing(log_path, phases: dict[str, float], elapsed: float):
+        parts = ", ".join(f"{key}={value:.3f}s" for key, value in sorted(phases.items()))
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"total={elapsed:.3f}s, {parts}\n")
+        if log_path.stat().st_size > 256 * 1024:
+            with log_path.open("rb") as handle:
+                handle.seek(-128 * 1024, os.SEEK_END)
+                tail = handle.read()
+            with log_path.open("wb") as handle:
+                handle.write(tail)
+
+    def _record_scan_timing(self, phases: dict[str, float], elapsed: float):
+        """Append phase timings to a local diagnostics log without file paths."""
+
+        try:
+            from lib.core import app_data_dir
+
+            log_path = app_data_dir() / "scan_timing.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._append_scan_timing(log_path, phases, elapsed)
+        except OSError:
+            # Diagnostics must never turn a successful scan into an error.
+            pass
 
     def finish_scan(self, records: list[FileRecord]):
         worker = self.current_worker
@@ -1739,7 +2012,31 @@ class QQCleanerApp(FluentWidget):
             )
         elapsed = getattr(worker, "elapsed", 0.0) if worker is not None else 0.0
         if elapsed:
-            status = self.i18n("status_scan_elapsed", base=status, seconds=f"{elapsed:.1f}")
+            phases = getattr(worker, "phase_times", {})
+            cache_load = phases.get("file_cache_load", 0.0) + phases.get("directory_snapshot_load", 0.0)
+            walk = phases.get("full_walk", phases.get("incremental_walk", 0.0))
+            persist = phases.get("persist", 0.0)
+            phase_label = (
+                f"file={phases.get('file_cache_load', 0.0):.1f}s,"
+                f" dirs={phases.get('directory_snapshot_load', 0.0):.1f}s,"
+                f" walk={walk:.1f}s,"
+                f" file-save={phases.get('file_cache_save', 0.0):.1f}s,"
+                f" dir-save={phases.get('directory_snapshot_save', 0.0):.1f}s"
+            )
+            status = self.i18n(
+                "status_scan_elapsed",
+                base=status,
+                seconds=f"{elapsed:.1f}",
+                cache_load=f"{cache_load:.1f}",
+                walk=f"{walk:.1f}",
+                phases=phase_label,
+                persist=f"{persist:.1f}",
+            )
+        if worker is not None and getattr(worker, "cache_write_error", ""):
+            status += " " + self.i18n("status_cache_write_failed")
+            status += " " + self.i18n(
+                "status_cache_write_error", error=worker.cache_write_error[:240]
+            )
         self.status_label.setText(status)
 
     def finish_scan_canceled(self):
@@ -2212,6 +2509,10 @@ class QQCleanerApp(FluentWidget):
             self.checked_month_keys = {
                 key for key in self.checked_month_keys if key in self.group_map
             }
+            # Take the cards out first; populate_table() re-selects a month and
+            # calls set_records(), which then sees identical content and skips
+            # the rebuild.  This is what keeps deleting from freezing the GUI.
+            self.preview_panel.drop_paths(deleted)
             self.populate_table()
             self.update_summaries()
 
@@ -2254,6 +2555,10 @@ class QQCleanerApp(FluentWidget):
         )
         self.delete_button.setEnabled(not is_busy and bool(self.records))
         self.nsfw_button.setEnabled(not is_busy and bool(self.records))
+        if hasattr(self, "preview_panel"):
+            self.preview_panel.delete_selection_button.setEnabled(
+                not is_busy and bool(self.preview_panel.selected_paths)
+            )
         self.browse_button.setEnabled(not is_busy)
         self.auto_select_button.setEnabled(not is_busy)
         self.time_policy_combo.setEnabled(not is_busy)
@@ -2362,7 +2667,7 @@ class QQCleanerApp(FluentWidget):
     def make_filter_card(self, record: FileRecord, parent: QWidget):
         """Thumbnail for the filter view, badged with its score."""
 
-        pixmap = load_thumbnail(record.path)
+        pixmap = cached_thumbnail(record.path)
         if pixmap.isNull():
             return None
         view = self.filter_view
@@ -2592,6 +2897,13 @@ class QQCleanerApp(FluentWidget):
             InfoBar.success(
                 self.i18n("whitelist_title"),
                 self.i18n("whitelist_removed", count=removed),
+                duration=3000,
+                parent=self,
+            )
+        else:
+            InfoBar.info(
+                self.i18n("whitelist_title"),
+                self.i18n("whitelist_not_listed", count=len(paths)),
                 duration=3000,
                 parent=self,
             )

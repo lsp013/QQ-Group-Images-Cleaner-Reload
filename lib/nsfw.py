@@ -27,13 +27,13 @@ import os
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 from lib.cache_budget import BUDGET_MB, maintain
 from lib.core import app_data_dir
+from lib.filter_tasks import ordered_filter_map
 
 # numpy + Pillow take about a second to import and are only needed once a scan
 # actually decodes an image, so they are loaded on first use instead of at
@@ -651,6 +651,8 @@ class NsfwEngine:
             if cancel is not None and cancel.is_set():
                 return
             detection = self.detect(path_list[index])
+            if cancel is not None and cancel.is_set():
+                return
             results[index] = self.judge_detection(detection)
             with lock:
                 seen[0] += 1
@@ -660,14 +662,10 @@ class NsfwEngine:
                 if done % commit_every == 0:
                     self.cache.commit()
 
-        if self.threads <= 1 or total <= 1:
-            for index in range(total):
-                if cancel is not None and cancel.is_set():
-                    break
-                work(index)
-        else:
-            with ThreadPoolExecutor(max_workers=self.threads) as pool:
-                list(pool.map(work, range(total)))
+        for _ in ordered_filter_map(
+            work, range(total), threads=self.threads, cancel=cancel
+        ):
+            pass
 
         self.cache.commit()
         return [item for item in results if item is not None]

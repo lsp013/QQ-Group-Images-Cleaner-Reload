@@ -85,9 +85,9 @@ pump(app)
 check("go_first returns to page 1", panel.current_page == 1)
 
 # --- changing the page size updates the hint --------------------------------
-panel.items_per_page_combo.setCurrentIndex(1)  # 40 per page
+panel.items_per_page_combo.setCurrentIndex(1)  # 50 per page
 pump(app)
-check("40 per page -> 1 page", panel.page_label.text() == "第 1 / 1 页", panel.page_label.text())
+check("50 per page -> 1 page", panel.page_label.text() == "第 1 / 1 页", panel.page_label.text())
 check("hint follows the page size", "1 页" in panel.pages_hint.text(), panel.pages_hint.text())
 check("single page: last disabled", not panel.last_button.isEnabled())
 

@@ -48,12 +48,12 @@ def scan_with(root, cache, snapshot_db, incremental):
         stats = {}
         records = scan_files(root, dir_stats=stats)
         cache.save(root, records)
-        snapshot_db.save(stats)
+        snapshot_db.save(stats, root)
         return records, None
     scanner = IncrementalScan(root, cached, known)
     records = scanner.run()
     cache.save(root, records)
-    snapshot_db.save(scanner.stats)
+    snapshot_db.save(scanner.stats, root)
     return records, scanner
 
 
@@ -128,6 +128,22 @@ try:
     reopened = DirSnapshot(cache_path)
     check(len(reopened.load()) >= 7, f"snapshot reloaded ({len(reopened.load())} dirs)")
     reopened.close()
+
+    print("cached descendant query")
+    child = os.path.join(root, "AA", "11")
+    cached_child = cache.load(child)
+    live_child = scan_files(child)
+    check(paths(cached_child) == paths(live_child), "subtree file-cache query matches a fresh child scan")
+    child_snapshot = snap.load(child)
+    child_prefix = os.path.normcase(os.path.normpath(child)) + os.sep
+    check(
+        bool(child_snapshot)
+        and all(
+            path == os.path.normcase(os.path.normpath(child)) or path.startswith(child_prefix)
+            for path in child_snapshot
+        ),
+        "subtree directory snapshot is re-rooted",
+    )
 finally:
     cache.close()
     shutil.rmtree(temp, ignore_errors=True)

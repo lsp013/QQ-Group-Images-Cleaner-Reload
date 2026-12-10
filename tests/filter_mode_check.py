@@ -162,7 +162,9 @@ for column_name, column in (("nsfw", view.nsfw_column), ("sfw", view.sfw_column)
         str(column.per_page),
     )
 
-# Page size 100 must actually render 100 cards, and the two columns must agree.
+# The page size of one column must NOT leak into the other: the two columns are
+# browsed independently, and a shared page size kept yanking the other column
+# back to page one.
 view.prepare(records, window.make_filter_card, per_page=20)
 window.apply_filter_hits(scope, {r.path: 0.8 for r in scope}, policy)
 app.processEvents()
@@ -171,14 +173,19 @@ view.nsfw_column.per_page_combo.setCurrentIndex(
 )
 app.processEvents()
 check(
-    "page size 100 reaches every column",
-    view.sfw_column.per_page == 100 and view.nsfw_column.per_page == 100,
-    f"{view.nsfw_column.per_page} / {view.sfw_column.per_page}",
+    "page size 100 applies to its own column",
+    view.nsfw_column.per_page == 100,
+    str(view.nsfw_column.per_page),
+)
+check(
+    "the other column keeps its page size",
+    view.sfw_column.per_page == 20,
+    str(view.sfw_column.per_page),
 )
 check(
     "page size change renders the page",
-    view.sfw_column.total_pages() == 1,
-    str(view.sfw_column.total_pages()),
+    view.nsfw_column.total_pages() == 1,
+    str(view.nsfw_column.total_pages()),
 )
 
 # "Largest first" must order by byte size, not by score.

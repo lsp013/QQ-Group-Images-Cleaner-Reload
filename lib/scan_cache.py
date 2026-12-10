@@ -377,13 +377,17 @@ class ScanCache:
 
         key = cache_key(root)
         display = os.path.normpath(str(root))
-        rows = []
-        for record in records:
-            rel = _relative_to(record.path, display)
-            if rel is None:
-                rel = _relative_to(record.path, key) or record.path
-            rows.append(
-                (
+        sql = (
+            "INSERT OR REPLACE INTO files (root, rel, size, ctime, mtime, atime)"
+            " VALUES (?,?,?,?,?,?)"
+        )
+
+        def iter_rows():
+            for record in records:
+                rel = _relative_to(record.path, display)
+                if rel is None:
+                    rel = _relative_to(record.path, key) or record.path
+                yield (
                     key,
                     rel,
                     record.size,
@@ -391,24 +395,34 @@ class ScanCache:
                     int(round(record.modified_time * 1000)),
                     int(round(record.accessed_time * 1000)),
                 )
-            )
+
+        # Stream bounded batches instead of retaining another 300k-row tuple
+        # list beside the already resident FileRecord objects.
         with self._lock:
             conn = self._connection()
-            conn.execute("DELETE FROM files WHERE root=?", (key,))
-            conn.executemany(
-                "INSERT OR REPLACE INTO files (root, rel, size, ctime, mtime, atime)"
-                " VALUES (?,?,?,?,?,?)",
-                rows,
-            )
-            conn.execute(
-                "INSERT INTO meta (root, scanned_at, file_count, display_root)"
-                " VALUES (?,?,?,?) ON CONFLICT(root) DO UPDATE SET"
-                " scanned_at=excluded.scanned_at,"
-                " file_count=excluded.file_count,"
-                " display_root=excluded.display_root",
-                (key, time.time(), len(rows), display),
-            )
-            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM files WHERE root=?", (key,))
+                batch = []
+                for row in iter_rows():
+                    batch.append(row)
+                    if len(batch) >= 5000:
+                        conn.executemany(sql, batch)
+                        batch.clear()
+                if batch:
+                    conn.executemany(sql, batch)
+                conn.execute(
+                    "INSERT INTO meta (root, scanned_at, file_count, display_root)"
+                    " VALUES (?,?,?,?) ON CONFLICT(root) DO UPDATE SET"
+                    " scanned_at=excluded.scanned_at,"
+                    " file_count=excluded.file_count,"
+                    " display_root=excluded.display_root",
+                    (key, time.time(), len(records), display),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             # Without this the WAL keeps every page of the batch: a 317k-row
             # insert left a 152 MB sidecar behind.
             checkpoint(conn)
@@ -499,44 +513,44 @@ class ScanCache:
                 "SELECT rel, size, ctime, mtime, atime FROM files WHERE root=?",
                 (base_key,),
             )
-            rows = cursor.fetchall()
-        if base_key == key:
-            return [
-                FileRecord(
-                    _join(display, rel),
-                    size,
-                    ctime / 1000.0,
-                    mtime / 1000.0,
-                    atime / 1000.0,
-                )
-                for rel, size, ctime, mtime, atime in rows
-            ]
+            wanted = os.path.normpath(str(root))
+            if base_key == key:
+                return [
+                    FileRecord(
+                        _join(display, rel),
+                        size,
+                        ctime / 1000.0,
+                        mtime / 1000.0,
+                        atime / 1000.0,
+                    )
+                    for rel, size, ctime, mtime, atime in cursor
+                ]
 
-        wanted = os.path.normpath(str(root))
-        sub_root = _relative_to(wanted, display)
-        if sub_root is None:
-            return []
-        # Filter on the stored relative form before touching paths: the child
-        # folder is a subtree of the cached one, so most rows are irrelevant.
-        prefix = os.path.normcase(sub_root) + os.sep
-        records: list[FileRecord] = []
-        for rel, size, ctime, mtime, atime in rows:
-            name = os.path.normcase(rel)
-            if name != os.path.normcase(sub_root) and not name.startswith(prefix):
-                continue
-            tail = rel[len(sub_root) + 1 :] if name != os.path.normcase(sub_root) else ""
-            if not tail:
-                continue
-            records.append(
-                FileRecord(
-                    _join(wanted, tail),
-                    size,
-                    ctime / 1000.0,
-                    mtime / 1000.0,
-                    atime / 1000.0,
+            sub_root = _relative_to(wanted, display)
+            if sub_root is None:
+                return []
+            # Keep Windows' case-insensitive path semantics. A binary SQL range
+            # would silently miss rows when the requested casing differs.
+            prefix = os.path.normcase(sub_root) + os.sep
+            records: list[FileRecord] = []
+            norm_sub_root = os.path.normcase(sub_root)
+            for rel, size, ctime, mtime, atime in cursor:
+                name = os.path.normcase(rel)
+                if name != norm_sub_root and not name.startswith(prefix):
+                    continue
+                tail = rel[len(sub_root) + 1 :] if name != norm_sub_root else ""
+                if not tail:
+                    continue
+                records.append(
+                    FileRecord(
+                        _join(wanted, tail),
+                        size,
+                        ctime / 1000.0,
+                        mtime / 1000.0,
+                        atime / 1000.0,
+                    )
                 )
-            )
-        return records
+            return records
 
     def close(self) -> None:
         with self._lock:

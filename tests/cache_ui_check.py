@@ -66,6 +66,26 @@ check("nsfw enabled", window.nsfw_button.isEnabled())
 status = window.status_label.text()
 check("status mentions cache", "缓存" in status, status)
 check("status has file count", "6" in status, status)
+check(
+    "cache view timings are recorded",
+    window.cache_view_load_ms >= 0
+    and window.cache_view_group_ms >= 0
+    and window.cache_view_ready_ms >= window.cache_view_load_ms,
+)
+
+# A fresh scan keeps the current result visible, labels it as cached, and locks deletion.
+window.is_scanning = False
+window.preview_panel.delete_selection_button.setEnabled(True)
+window.start_scan()
+check("cached result remains visible while scanning", len(window.records) == 6)
+check("manual refresh performs a full correctness scan", window.current_worker.incremental is False)
+check("scan status explains cached result", "缓存结果" in window.status_label.text())
+check("delete is disabled while scanning", not window.delete_button.isEnabled())
+check("batch delete is disabled while scanning", not window.preview_panel.delete_selection_button.isEnabled())
+window.current_worker.cancel()
+window.current_worker = None
+window.is_scanning = False
+window.set_busy(False)
 
 # A second call is idempotent (no duplicated records).
 window.offer_cached_scan()
@@ -88,6 +108,11 @@ window.scan_cache.close()
 window.deleteLater()
 app.processEvents()
 shutil.rmtree(tmpdir, ignore_errors=True)
+
+window.is_scanning = False
+window.set_busy(False)
+window.close()
+app.processEvents()
 
 print()
 if failures:
