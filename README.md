@@ -1,4 +1,4 @@
-﻿# QQ 群聊图片清理工具（Reload）
+# QQ 群聊图片清理工具（Reload）
 
 > 一款带 Fluent 界面的 **腾讯 QQ 桌面端** 群聊图片清理工具：找出被动缓存的海量群图片，按年月筛选后批量删除，把被“偷走”的几十 GB 硬盘空间拿回来。
 
@@ -165,10 +165,10 @@ A：源码运行时在仓库的 `models/` 目录（`320n.onnx`、`anime_nsfw_nan
 ## 🧪 开发与测试
 
 ```bash
-# 全部回归套件（32 套，离屏运行）
+# 默认回归套件（34 套，离屏运行）
 python tests/run_all_checks.py
 
-# 需要真实 QQ 目录 / 真实窗口的套件
+# 额外运行需要真实 QQ 目录 / 真实窗口的套件（共 38 套）
 python tests/run_all_checks.py --all
 ```
 
@@ -182,7 +182,7 @@ assets/                     图标与文档截图
 tests/                       回归套件与 test_core.py
 tools/                       缓存重建 / 迁移 / 清理等维护脚本
 QQ-Group-Images-Cleaner.spec PyInstaller 打包配置
-version.txt                  Windows 版本资源（0.0.2）
+version.txt                  Windows 版本资源（0.0.3）
 ```
 
 打包 exe：
