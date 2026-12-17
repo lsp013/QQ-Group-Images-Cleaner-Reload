@@ -58,7 +58,6 @@ from qfluentwidgets import (
     SubtitleLabel,
     TableWidget,
     Theme,
-    TitleLabel,
     TransparentToolButton,
     setTheme,
     setThemeColor,
@@ -99,6 +98,7 @@ from lib.thumbs import (
 from lib.whitelist import DEFAULT_WHITELIST_PATH, Whitelist
 from lib.widgets import MonthCombo, YearCombo
 from lib.workers import DeleteWorker, MoveWorker, ScanWorker
+from lib.wrap_row import WrapRow
 
 
 def resource_path(relative_path: str) -> Path:
@@ -1430,15 +1430,10 @@ class QQCleanerApp(FluentWidget):
         self.main_layout.setContentsMargins(22, top_margin, 22, 16)
         self.main_layout.setSpacing(14)
 
-        header_layout = QHBoxLayout()
-        self.title_label = TitleLabel("", self)
-        header_layout.addWidget(self.title_label, 1)
-
+        # The window title bar already names the app; the big bold title used to
+        # eat a whole row above the path bar, so the gear moved into that row.
         self.settings_button = TransparentToolButton(FIF.SETTING, self)
         self.settings_button.clicked.connect(self.show_settings)
-        header_layout.addSpacing(4)
-        header_layout.addWidget(self.settings_button)
-        self.main_layout.addLayout(header_layout)
 
         path_layout = QHBoxLayout()
         self.folder_label = StrongBodyLabel("", self)
@@ -1458,6 +1453,8 @@ class QQCleanerApp(FluentWidget):
         path_layout.addWidget(self.auto_select_button)
         path_layout.addWidget(self.browse_button)
         path_layout.addWidget(self.scan_button)
+        path_layout.addSpacing(4)
+        path_layout.addWidget(self.settings_button)
         self.main_layout.addLayout(path_layout)
 
         # What a scan will touch, spelled out before anything is deleted.
@@ -1465,7 +1462,6 @@ class QQCleanerApp(FluentWidget):
         self.folder_hint.setWordWrap(True)
         self.main_layout.addWidget(self.folder_hint)
 
-        control_layout = QHBoxLayout()
         self.time_policy_label = CaptionLabel("", self)
         self.time_policy_combo = ComboBox(self)
         self.time_policy_combo.currentIndexChanged.connect(self.on_time_policy_changed)
@@ -1486,17 +1482,6 @@ class QQCleanerApp(FluentWidget):
         )
         self.delete_mode_segment.setCurrentItem(self.delete_mode)
 
-        control_layout.addWidget(self.time_policy_label)
-        control_layout.addWidget(self.time_policy_combo)
-        control_layout.addSpacing(12)
-        control_layout.addWidget(self.delete_mode_label)
-        control_layout.addWidget(self.delete_mode_segment)
-        control_layout.addStretch(1)
-        self.main_layout.addLayout(control_layout)
-
-        # The date range gets its own row: squeezing it into the row above made
-        # the labels overlap as soon as the window was narrower than ~1180 px.
-        date_layout = QHBoxLayout()
         self.delete_label = CaptionLabel("", self)
         self.start_date_label = CaptionLabel("", self)
         self.start_year_spinbox = YearCombo(self)
@@ -1516,18 +1501,35 @@ class QQCleanerApp(FluentWidget):
         self.delete_button.setEnabled(False)
         self.delete_button.clicked.connect(self.start_delete)
 
-        date_layout.addWidget(self.delete_label)
-        date_layout.addSpacing(6)
-        date_layout.addWidget(self.start_date_label)
-        date_layout.addWidget(self.start_year_spinbox)
-        date_layout.addWidget(self.start_month_spinbox)
-        date_layout.addSpacing(10)
-        date_layout.addWidget(self.end_date_label)
-        date_layout.addWidget(self.end_year_spinbox)
-        date_layout.addWidget(self.end_month_spinbox)
-        date_layout.addStretch(1)
-        date_layout.addWidget(self.delete_button)
-        self.main_layout.addLayout(date_layout)
+        # One wrapping strip for everything that configures a delete: at 1180 px
+        # it fits on a single row, at the 980 px minimum it becomes two, and it
+        # never lets two labels land on top of each other
+        # (tests/control_strip_check.py).  The row this frees goes to the
+        # thumbnails, which is what the user asked for.
+        # The combos' placeholder widths (128 / 100) are wider than the dates
+        # they hold; fixed widths keep the whole date range on the same row as
+        # the delete mode at the default 1180 px width.
+        for combo, width in (
+            (self.start_year_spinbox, 112),
+            (self.start_month_spinbox, 80),
+            (self.end_year_spinbox, 112),
+            (self.end_month_spinbox, 80),
+        ):
+            combo.setFixedWidth(width)
+        self.top_controls = WrapRow(self)
+        self.top_controls.add_group(self.time_policy_label, self.time_policy_combo)
+        self.top_controls.add_group(self.delete_mode_label, self.delete_mode_segment)
+        self.top_controls.add_group(
+            self.delete_label,
+            self.start_date_label,
+            self.start_year_spinbox,
+            self.start_month_spinbox,
+            self.end_date_label,
+            self.end_year_spinbox,
+            self.end_month_spinbox,
+        )
+        self.top_controls.add(self.delete_button)
+        self.main_layout.addWidget(self.top_controls)
 
         summary_layout = QHBoxLayout()
         self.months_summary = BodyLabel("", self)
@@ -1621,7 +1623,6 @@ class QQCleanerApp(FluentWidget):
 
     def update_ui_language(self):
         self.setWindowTitle(self.i18n("window_title"))
-        self.title_label.setText(self.i18n("app_title"))
         self.settings_button.setToolTip(self.i18n("settings_btn"))
         self.settings_button.setAccessibleName(self.i18n("settings_btn"))
         self.folder_label.setText(self.i18n("folder_label"))
@@ -1660,6 +1661,11 @@ class QQCleanerApp(FluentWidget):
         self.update_table_headers()
         self.update_summaries()
         self.update_month_selection_buttons()
+        # The labels just changed width, so the strip has to re-flow now instead
+        # of waiting for the next window resize.
+        row = getattr(self, "top_controls", None)
+        if row is not None:
+            row.relayout()
 
         if self.root_path:
             self.status_label.setText(self.i18n("status_folder_selected", path=self.root_path))

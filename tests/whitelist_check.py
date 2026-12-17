@@ -96,11 +96,17 @@ app.processEvents()
 button = view.nsfw_column.whitelist_button
 check("button exists on both columns", view.sfw_column.whitelist_button is not None)
 check("button label is translated", button.text() == window.i18n("whitelist_add"), button.text())
+strip = view.nsfw_column.controls_row
+save_rect = view.nsfw_column.save_button.geometry()
+button_rect = button.geometry()
+same_line = save_rect.top() < button_rect.bottom() and button_rect.top() < save_rect.bottom()
+after_save = (
+    button_rect.x() > save_rect.x() if same_line else button_rect.top() > save_rect.top()
+)
 check(
-    "save row puts whitelist right of save",
-    view.nsfw_column.layout.count() >= 4
-    and button.parent() is view.nsfw_column,
-    str(view.nsfw_column.layout.count()),
+    "whitelist sits after save in the strip",
+    button.parent() is strip and after_save,
+    f"whitelist {button_rect} vs save {save_rect}",
 )
 window.apply_filter_hits([record], {record.path: 0.1}, None)
 app.processEvents()

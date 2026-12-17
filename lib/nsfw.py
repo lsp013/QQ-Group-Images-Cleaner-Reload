@@ -385,23 +385,42 @@ class ScoreCache:
         self.path = str(path)
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        # A cache that cannot be opened (read-only profile, sandbox, full
+        # disk, corrupt file) must never fail the scan itself.
+        self._disabled = False
 
-    def _connection(self) -> sqlite3.Connection:
+    @property
+    def disabled(self) -> bool:
+        return self._disabled
+
+    def _connection(self) -> sqlite3.Connection | None:
+        if self._disabled:
+            return None
         if self._conn is None:
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self.path, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS scores ("
-                " path TEXT NOT NULL,"
-                " size INTEGER NOT NULL,"
-                " mtime_ns INTEGER NOT NULL,"
-                " nn BLOB,"
-                " an BLOB,"
-                " PRIMARY KEY (path, size, mtime_ns))"
-            )
-            conn.commit()
+            conn: sqlite3.Connection | None = None
+            try:
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(self.path, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS scores ("
+                    " path TEXT NOT NULL,"
+                    " size INTEGER NOT NULL,"
+                    " mtime_ns INTEGER NOT NULL,"
+                    " nn BLOB,"
+                    " an BLOB,"
+                    " PRIMARY KEY (path, size, mtime_ns))"
+                )
+                conn.commit()
+            except (sqlite3.Error, OSError):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                self._disabled = True
+                return None
             self._conn = conn
         return self._conn
 
@@ -418,7 +437,10 @@ class ScoreCache:
         if key is None:
             return None
         with self._lock:
-            row = self._connection().execute(
+            conn = self._connection()
+            if conn is None:
+                return None
+            row = conn.execute(
                 "SELECT nn, an FROM scores WHERE path=? AND size=? AND mtime_ns=?",
                 (path, key[0], key[1]),
             ).fetchone()
@@ -446,6 +468,8 @@ class ScoreCache:
         )
         with self._lock:
             conn = self._connection()
+            if conn is None:
+                return
             conn.execute(
                 "INSERT INTO scores (path, size, mtime_ns, nn, an) VALUES (?,?,?,?,?) "
                 "ON CONFLICT(path, size, mtime_ns) DO UPDATE SET nn=excluded.nn, an=excluded.an",
@@ -465,7 +489,10 @@ class ScoreCache:
 
     def count(self) -> int:
         with self._lock:
-            return int(self._connection().execute("SELECT COUNT(*) FROM scores").fetchone()[0])
+            conn = self._connection()
+            if conn is None:
+                return 0
+            return int(conn.execute("SELECT COUNT(*) FROM scores").fetchone()[0])
 
     def close(self) -> None:
         with self._lock:

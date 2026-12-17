@@ -46,6 +46,7 @@ from qfluentwidgets import (
 from lib import categories, nsfw, screenshots, thumbs
 from lib.widgets import FloatSpin
 from lib.workers import CategoryWorker, NsfwWorker, ScreenshotWorker
+from lib.wrap_row import WrapRow
 
 COLUMN_MIN_WIDTH = 340
 
@@ -71,9 +72,9 @@ SORT_LABELS = {
 }
 PER_PAGE_CHOICES = (20, 50, 100, 500, 1000)
 
-# Buttons sit in four stacked rows above the grid, so every pixel they take is
-# a pixel of thumbnail the user loses.  26 px still fits the Fluent text without
-# clipping and gives roughly one extra row of thumbnails per column.
+# Buttons sit in a compact strip above the grid, so every pixel they take is a
+# pixel of thumbnail the user loses.  26 px still fits the Fluent text without
+# clipping and keeps the strip at two lines for the two-column width.
 COMPACT_BUTTON_HEIGHT = 26
 COMPACT_COMBO_HEIGHT = 26
 
@@ -124,9 +125,13 @@ class FilterColumn(SimpleCardWidget):
         self.dot.setTextColor(accent, accent)
         self.title_label = StrongBodyLabel("", self)
         self.count_label = CaptionLabel("", self)
+        # Selection feedback lives in the header: it used to own a strip row of
+        # its own, which pushed the thumbnails down by a whole line.
+        self.selection_label = CaptionLabel("", self)
         header.addWidget(self.dot)
         header.addWidget(self.title_label)
         header.addWidget(self.count_label)
+        header.addWidget(self.selection_label)
         header.addStretch(1)
         self.layout.addLayout(header)
 
@@ -179,8 +184,6 @@ class FilterColumn(SimpleCardWidget):
         self.unwhitelist_button = _compact(PushButton(FIF.REMOVE_FROM, "", self))
         self.unwhitelist_button.clicked.connect(self.request_unwhitelist)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(4)
         self.select_all_button = _compact(PushButton("", self))
         self.clear_button = _compact(PushButton("", self))
         self.delete_button = _compact(PrimaryPushButton("", self))
@@ -189,33 +192,22 @@ class FilterColumn(SimpleCardWidget):
         self.clear_button.clicked.connect(self.clear_selection)
         self.delete_button.clicked.connect(self.request_delete)
         self.delete_kind_button.clicked.connect(self.request_delete_kind)
-        actions.addWidget(self.select_all_button)
-        actions.addWidget(self.clear_button)
-        actions.addWidget(self.delete_button)
-        actions.addWidget(self.delete_kind_button)
-        actions.addStretch(1)
-        self.selection_label = CaptionLabel("", self)
-        actions.addWidget(self.selection_label)
-        self.layout.addLayout(actions)
 
-        # Saving lives on its own row: six buttons on one line squeeze the
-        # labels down at the 980 px minimum window width.
-        save_row = QHBoxLayout()
-        save_row.setSpacing(4)
-        save_row.addWidget(self.save_mode_switch)
-        save_row.addWidget(self.save_button)
-        save_row.addStretch(1)
-        self.layout.addLayout(save_row)
-
-        # Whitelisting needs its own row as well: "加入白名单" + "移出白名单" next
-        # to 保存 clipped their labels at the two-column width (checked by
-        # tests/column_ink_check.py).
-        whitelist_row = QHBoxLayout()
-        whitelist_row.setSpacing(4)
-        whitelist_row.addWidget(self.whitelist_button)
-        whitelist_row.addWidget(self.unwhitelist_button)
-        whitelist_row.addStretch(1)
-        self.layout.addLayout(whitelist_row)
+        # The column used to stack three control rows (actions, save, whitelist)
+        # above the grid, and every one of them cost a row of thumbnails.  They
+        # now share one wrapping strip: two lines at the two-column width, and
+        # nothing gets squeezed into an overlap when the window narrows
+        # (tests/control_strip_check.py).
+        self.controls_row = WrapRow(self)
+        self.controls_row.add_group(
+            self.select_all_button,
+            self.clear_button,
+            self.delete_button,
+            self.delete_kind_button,
+        )
+        self.controls_row.add_group(self.save_mode_switch, self.save_button)
+        self.controls_row.add_group(self.whitelist_button, self.unwhitelist_button)
+        self.layout.addWidget(self.controls_row)
 
         self.scroll_area = ScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
@@ -522,6 +514,11 @@ class FilterColumn(SimpleCardWidget):
         self.whitelist_button.setEnabled(count > 0)
         self.unwhitelist_button.setEnabled(count > 0)
         self.select_all_button.setEnabled(bool(self.records))
+        # "已选 N 张" changes the strip's width, so re-flow before the next
+        # resize event gets a chance to.
+        row = getattr(self, "controls_row", None)
+        if row is not None:
+            row.relayout()
 
     def request_delete(self):
         paths = [
@@ -1193,7 +1190,11 @@ class FilterModeView(QWidget):
                 cache_path=str(categories.DEFAULT_CACHE_PATH),
             )
         else:
-            worker = NsfwWorker(paths, policy=self.current_policy())
+            worker = NsfwWorker(
+                paths,
+                policy=self.current_policy(),
+                cache_path=getattr(self, "nsfw_cache_path", None),
+            )
         worker.signals.progress.connect(self._on_progress)
         worker.signals.finished.connect(self._on_finished)
         worker.signals.canceled.connect(self._on_canceled)

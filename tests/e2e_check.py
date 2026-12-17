@@ -91,12 +91,15 @@ check("scope handed to the view", len(view.all_records) == 24, f"{len(view.all_r
 
 view.threshold_spin.setValue(0.05)
 view.review_spin.setValue(0.02)
+# Keep the score cache inside this test's temp tree: the real cache lives in
+# %LOCALAPPDATA%, which a sandboxed run may not be allowed to write.
+nsfw_cache_path = os.path.join(lib_root, "_cache", "nsfw_cache.sqlite3")
+view.nsfw_cache_path = nsfw_cache_path
 view.start_scan()
 pump(app, 300, until=lambda: not view.is_running)
 check("scan completed", not view.is_running, view.status_label.text())
 check("scores cached for re-judging", len(view.hits) == 24, f"{len(view.hits)}")
-check("cache file written", os.path.isfile(nsfw.DEFAULT_CACHE_PATH),
-      nsfw.DEFAULT_CACHE_PATH)
+check("cache file written", os.path.isfile(nsfw_cache_path), nsfw_cache_path)
 
 flagged = len(view.nsfw_column.records)
 clean = len(view.sfw_column.records)
